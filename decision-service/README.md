@@ -49,7 +49,9 @@ py -m decision_service sources
 
 The commands use PostgreSQL when `STONKS_DB`, in `.env` or the environment, is a
 `postgresql://` URL, and the SQLite file `data\sources.sqlite` otherwise. The tests use SQLite,
-and `tests/test_postgres.py` also runs against Postgres when it is up.
+and `tests/test_postgres.py` also runs against Postgres when it is up. If Postgres doesn't answer
+within 5 seconds, those tests are skipped and `-v` shows why. Run the tests from the
+`decision-service` folder.
 
 Set up once (Docker Desktop must be running):
 

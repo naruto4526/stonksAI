@@ -1,8 +1,9 @@
 """The store on PostgreSQL.
 
 Runs when STONKS_TEST_DB, or else STONKS_DB (both also read from .env), is a postgresql:// URL
-and psycopg is installed; skipped otherwise. Each test creates its own schema and drops it
-afterwards, so the real tables are never touched.
+and psycopg is installed; skipped otherwise. Also skipped, with the reason, when that server
+doesn't answer within 5 seconds (Docker Desktop or the container not running). Each test
+creates its own schema and drops it afterwards, so the real tables are never touched.
 """
 
 import io
@@ -18,7 +19,7 @@ from decision_service.cli import load_env_file, main
 from decision_service.events import EventTracker, rebuild_events
 from decision_service.report import build_report
 from decision_service.sources import SOURCES
-from decision_service.store import Store, copy_database, is_postgres_url
+from decision_service.store import Store, copy_database, describe_target, is_postgres_url
 from decision_service.timeutil import utcnow
 
 from .helpers import fixture
@@ -55,9 +56,21 @@ def record_fixture_run(store: Store) -> int:
 @unittest.skipUnless(is_postgres_url(URL) and psycopg is not None,
                      "set STONKS_TEST_DB to a postgresql:// URL and install psycopg to test PostgreSQL")
 class PostgresStoreTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Check once that the server answers, instead of every test waiting out a timeout
+        try:
+            probe = psycopg.connect(URL, autocommit=True, connect_timeout=5)
+            probe.execute("SELECT 1")
+            probe.close()
+        except Exception as exc:
+            raise unittest.SkipTest(
+                f"PostgreSQL at {describe_target(URL)} isn't answering ({type(exc).__name__}). "
+                "Start Docker Desktop and run: docker compose up -d") from None
+
     def setUp(self):
         self.schema = "test_" + secrets.token_hex(4)
-        self.admin = psycopg.connect(URL, autocommit=True)
+        self.admin = psycopg.connect(URL, autocommit=True, connect_timeout=10)
         self.admin.execute(f"CREATE SCHEMA {self.schema}")
         self.url = in_schema(URL, self.schema)
         self.store = Store(self.url)
