@@ -6,7 +6,9 @@ doesn't answer within 5 seconds (Docker Desktop or the container not running). E
 creates its own schema and drops it afterwards, so the real tables are never touched.
 """
 
+import importlib.util
 import io
+import json
 import os
 import secrets
 import tempfile
@@ -133,6 +135,46 @@ class PostgresStoreTests(unittest.TestCase):
         text = out.getvalue()
         self.assertIn("Rebuilt events for all runs", text)
         self.assertIn("PER SOURCE", text)
+
+    def test_documents_and_decisions(self):
+        record_fixture_run(self.store)
+        event = self.store.events()[0]
+        doc_id = self.store.save_document(event_id=event["id"], exchange="NSE", kind="pdf", text="Revenue \u20b9 4,663.27",
+                                          chars=20, scanned=0, fetched_at="2026-11-19T04:30:00+00:00", fetch_ms=12.5)
+        self.assertEqual(self.store.document_for_event(event["id"])["text"], "Revenue \u20b9 4,663.27")
+        fields = dict(event_id=event["id"], mode="replay", model="fake", prompt_version="v1", direction="up",
+                      confidence=80, relevant=1, key_facts=json.dumps(["Revenue up 12%"]), cost_usd=0.0015,
+                      document_id=doc_id, action="buy", started_at="2026-11-19T04:31:00+00:00")
+        decision_id = self.store.save_decision(**fields)
+        row = self.store.find_decision(event["id"], "replay", "fake", "v1")
+        self.assertEqual((row["id"], row["confidence"], row["cost_usd"], row["action"]), (decision_id, 80, 0.0015, "buy"))
+        with self.assertRaises(Exception):
+            self.store.save_decision(**fields)  # one decision per event, mode, model and prompt
+        self.store.delete_decision(decision_id)
+        self.assertIsNone(self.store.find_decision(event["id"], "replay", "fake", "v1"))
+        with self.assertRaises(ValueError):
+            self.store.save_decision(**fields, price_target=900)
+
+    @unittest.skipUnless(all(importlib.util.find_spec(m) for m in ("langgraph", "pydantic", "pypdf")),
+                         "needs langgraph, pydantic and pypdf")
+    def test_decision_flow_on_postgres(self):
+        """The decision-flow tests from test_decide, each on its own fresh PostgreSQL schema."""
+        from .test_decide import FlowTests
+
+        names = [n for n in dir(FlowTests) if n.startswith("test_") and "command" not in n]
+        self.assertGreaterEqual(len(names), 4)
+        for name in names:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                schema = "test_" + secrets.token_hex(4)
+                self.admin.execute(f"CREATE SCHEMA {schema}")
+                store = Store(in_schema(URL, schema))
+                try:
+                    case = FlowTests(name)
+                    case.use_store(store, Path(tmp))
+                    getattr(case, name)()
+                finally:
+                    store.close()
+                    self.admin.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
 if __name__ == "__main__":

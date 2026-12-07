@@ -37,6 +37,7 @@ _COLUMNS = {
     "nse_symbol": ("symbol",),
     "bse_code": ("securitycode", "scripcode", "fininstrmid"),
     "name": ("nameofcompany", "issuername", "companyname", "securityname", "fininstrmnm"),
+    "series": ("series",),
 }
 _AMBIGUOUS = ""
 
@@ -59,6 +60,7 @@ class Security:
     name: str
     nse_symbol: str | None = None
     bse_code: str | None = None
+    series: str | None = None  # NSE series: EQ normal, BE/BZ trade-for-trade, SM/ST SME
 
 
 class SecurityMaster:
@@ -102,6 +104,7 @@ class SecurityMaster:
                 security = self.by_isin[isin] = Security(isin=isin, name=name)
             if symbol:
                 security.nse_symbol = security.nse_symbol or symbol
+                security.series = security.series or _pick(row, "series")
                 self.by_symbol[symbol.upper()] = isin
             if code:
                 security.bse_code = security.bse_code or code

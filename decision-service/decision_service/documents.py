@@ -167,6 +167,96 @@ def inspect_pdf(body: bytes) -> dict:
     return info
 
 
+def pdf_text(body: bytes) -> tuple[str, dict]:
+    """All the text of a PDF, each page headed [page N], with the same counts as inspect_pdf."""
+    from pypdf import PdfReader  # ImportError here means pypdf isn't installed
+
+    started = time.perf_counter()
+    reader = PdfReader(io.BytesIO(body))
+    info: dict = {"encrypted": bool(reader.is_encrypted)}
+    if reader.is_encrypted:
+        reader.decrypt("")
+    pages, chars = [], []
+    for number, page in enumerate(reader.pages[:300], 1):
+        try:
+            text = (page.extract_text() or "").strip()
+        except Exception:  # one bad page shouldn't hide the rest
+            text = ""
+        chars.append(len(text))
+        pages.append(f"[page {number}]\n{text}")
+    info["pages"] = len(reader.pages)
+    info["chars"] = sum(chars)
+    info["scanned"] = bool(chars) and sum(chars) / len(chars) < SCANNED_CHARS_PER_PAGE
+    info["extract_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    return "\n\n".join(pages), info
+
+
+def xbrl_text(body: bytes, limit: int = 400) -> str:
+    """An XBRL announcement form as 'Field: value' lines (NSE posts forms like these for many filings)."""
+    lines, seen = [], set()
+    for _, element in ET.iterparse(io.BytesIO(body), events=("end",)):
+        if "contextRef" in element.attrib and (element.text or "").strip():
+            line = f"{_local(element.tag)}: {' '.join(element.text.split())}"
+            if line not in seen:
+                seen.add(line)
+                lines.append(line)
+        element.clear()
+        if len(lines) >= limit:
+            break
+    return "\n".join(lines)
+
+
+def extract_text(body: bytes, kind: str) -> tuple[str, dict]:
+    """The readable text of a downloaded attachment, and what was found: pages, characters, scanned."""
+    started = time.perf_counter()
+    if kind == "pdf":
+        return pdf_text(body)
+    if kind == "zip":
+        archive = zipfile.ZipFile(io.BytesIO(body))
+        pdfs = sorted((m for m in archive.infolist() if m.filename.lower().endswith(".pdf")), key=lambda m: -m.file_size)
+        if pdfs:
+            text, info = pdf_text(archive.read(pdfs[0]))
+            return text, {**info, "inner": pdfs[0].filename}
+        xmls = [m for m in archive.infolist() if m.filename.lower().endswith(".xml")]
+        if xmls:
+            return extract_text(archive.read(xmls[0]), "xbrl")
+        return "", {"error": "no PDF or XML inside the ZIP"}
+    if kind in ("xbrl", "xml"):
+        text = xbrl_text(body)
+        return text, {"pages": None, "chars": len(text), "scanned": False,
+                      "extract_ms": round((time.perf_counter() - started) * 1000, 1)}
+    return "", {"error": f"can't read a {kind} file"}
+
+
+def cache_path(out_dir: str | Path, exchange: str, key: str) -> Path:
+    return Path(out_dir) / exchange.lower() / _safe_name(key)
+
+
+def fetch_cached(client: HttpClient, url: str, exchange: str, key: str, out_dir: str | Path) -> dict:
+    """Download an attachment, or read it from out_dir if it was downloaded before.
+
+    Returns body, kind (pdf, zip, xbrl, ...), cached, status, elapsed_ms and error.
+    """
+    path = cache_path(out_dir, exchange, key)
+    if path.exists():
+        body = path.read_bytes()
+        return {"body": body, "kind": sniff(body), "cached": True, "status": 200, "elapsed_ms": 0.0, "error": None, "url": url}
+    fetched = _fetch(client, url)
+    body = fetched.get("body") or b""
+    ok = fetched.get("status") is not None and 200 <= fetched["status"] < 300
+    kind = sniff(body, fetched.get("content_type") or "") if ok else None
+    error = fetched.get("error")
+    if ok and kind in ("html", "empty", "other"):
+        ok, error = False, f"not a document ({kind})"
+    if ok:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+    elif not error:
+        error = f"HTTP {fetched.get('status')}"
+    return {"body": body if ok else b"", "kind": kind, "cached": False, "status": fetched.get("status"),
+            "elapsed_ms": fetched.get("elapsed_ms"), "error": None if ok else error, "url": fetched.get("url", url)}
+
+
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 

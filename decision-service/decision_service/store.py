@@ -101,6 +101,62 @@ CREATE TABLE IF NOT EXISTS events (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_company_session ON events(company_id, session_date);
+CREATE TABLE IF NOT EXISTS documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL,
+    exchange TEXT,
+    source TEXT,
+    url TEXT,
+    kind TEXT,
+    bytes INTEGER,
+    sha256 TEXT,
+    pages INTEGER,
+    chars INTEGER,
+    scanned INTEGER,
+    text TEXT,
+    fetched_at TEXT NOT NULL,
+    fetch_ms REAL,
+    extract_ms REAL
+);
+CREATE INDEX IF NOT EXISTS documents_event ON documents(event_id);
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    as_of TEXT,
+    entry TEXT,
+    series TEXT,
+    tradable_intraday INTEGER,
+    skip_reason TEXT,
+    document_id INTEGER,
+    relevant INTEGER,
+    new_information INTEGER,
+    event_type TEXT,
+    direction TEXT,
+    confidence INTEGER,
+    move_size TEXT,
+    surprise_vs_last_quarter TEXT,
+    surprise_vs_last_year TEXT,
+    horizon TEXT,
+    key_facts TEXT,
+    reasoning TEXT,
+    raw_output TEXT,
+    error TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cost_usd REAL,
+    action TEXT,
+    action_reason TEXT,
+    started_at TEXT NOT NULL,
+    document_ready_at TEXT,
+    llm_started_at TEXT,
+    llm_finished_at TEXT,
+    finished_at TEXT,
+    UNIQUE (event_id, mode, model, prompt_version)
+);
+CREATE INDEX IF NOT EXISTS decisions_event ON decisions(event_id);
 """
 
 # Columns added after the first release; older databases get them on open.
@@ -113,7 +169,16 @@ EVENT_COLUMNS = (
 )
 
 
-TABLES = ("runs", "polls", "sightings", "events")  # in an order that keeps references valid
+TABLES = ("runs", "polls", "sightings", "events", "documents", "decisions")  # an order that keeps references valid
+DOCUMENT_COLUMNS = ("event_id", "exchange", "source", "url", "kind", "bytes", "sha256", "pages", "chars",
+                    "scanned", "text", "fetched_at", "fetch_ms", "extract_ms")
+DECISION_COLUMNS = (
+    "event_id", "mode", "model", "prompt_version", "as_of", "entry", "series", "tradable_intraday",
+    "skip_reason", "document_id", "relevant", "new_information", "event_type", "direction", "confidence",
+    "move_size", "surprise_vs_last_quarter", "surprise_vs_last_year", "horizon", "key_facts", "reasoning",
+    "raw_output", "error", "input_tokens", "output_tokens", "cost_usd", "action", "action_reason",
+    "started_at", "document_ready_at", "llm_started_at", "llm_finished_at", "finished_at",
+)
 CONNECT_TIMEOUT_S = 10  # fail fast on a wrong address rather than hang for minutes
 POSTGRES_DRIVER_MISSING = 'PostgreSQL needs the psycopg driver: py -m pip install "psycopg[binary]"'
 Row = Mapping[str, Any]
@@ -372,9 +437,69 @@ class Store:
                     (from_run,),
                 )
 
+    # Documents and decisions ---------------------------------------------------------
+    def _insert(self, table: str, allowed: tuple[str, ...], fields: dict) -> int:
+        unknown = set(fields) - set(allowed)
+        if unknown:
+            raise ValueError(f"unknown {table} fields: {sorted(unknown)}")
+        columns = list(fields)
+        with self._lock, self._tx():
+            return self._insert_id(
+                f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+                tuple(fields.values()),
+            )
+
+    def save_document(self, **fields) -> int:
+        return self._insert("documents", DOCUMENT_COLUMNS, fields)
+
+    def document_for_event(self, event_id: int) -> Row | None:
+        rows = self._query("SELECT * FROM documents WHERE event_id = ? ORDER BY id DESC LIMIT 1", (event_id,))
+        return rows[0] if rows else None
+
+    def save_decision(self, **fields) -> int:
+        return self._insert("decisions", DECISION_COLUMNS, fields)
+
+    def find_decision(self, event_id: int, mode: str, model: str, prompt_version: str) -> Row | None:
+        rows = self._query(
+            "SELECT * FROM decisions WHERE event_id = ? AND mode = ? AND model = ? AND prompt_version = ?",
+            (event_id, mode, model, prompt_version),
+        )
+        return rows[0] if rows else None
+
+    def session_actions(self, company_id: str, session_date: str, mode: str, model: str, prompt_version: str) -> list[Row]:
+        """Buy and sell decisions already taken for a company's events in one trading session."""
+        return self._query(
+            "SELECT d.id, d.event_id, d.action, d.as_of, e.news_time FROM decisions d JOIN events e ON e.id = d.event_id "
+            "WHERE e.company_id = ? AND e.session_date = ? AND d.mode = ? AND d.model = ? AND d.prompt_version = ? "
+            "AND d.action IN ('buy', 'sell') ORDER BY d.as_of, e.news_time, d.event_id",
+            (company_id, session_date, mode, model, prompt_version),
+        )
+
+    def delete_decision(self, decision_id: int) -> None:
+        with self._lock, self._tx():
+            self._run("DELETE FROM decisions WHERE id = ?", (decision_id,))
+
+    def decisions(self, mode: str | None = None, model: str | None = None) -> list[Row]:
+        sql, params = "SELECT * FROM decisions WHERE 1 = 1", []
+        if mode:
+            sql += " AND mode = ?"
+            params.append(mode)
+        if model:
+            sql += " AND model = ?"
+            params.append(model)
+        return self._query(sql + " ORDER BY id", tuple(params))
+
     def event_copies(self, event_id: int) -> list[Row]:
         """Every sighting linked to an event, in the order they were seen."""
         return self._query("SELECT * FROM sightings WHERE event_id = ? ORDER BY detected_at, id", (event_id,))
+
+    def company_events(self, company_id: str, since: str, before: str, exclude_id: int | None = None) -> list[Row]:
+        """A company's events with news_time in [since, before), oldest first."""
+        return self._query(
+            "SELECT * FROM events WHERE company_id = ? AND id <> ? AND news_time >= ? AND news_time < ? "
+            "ORDER BY news_time, id",
+            (company_id, exclude_id or 0, since, before),
+        )
 
     def events(self, run_id: int | None = None) -> list[Row]:
         if run_id is None:

@@ -1,7 +1,7 @@
 [project]
 name = "decision-service"
 version = "0.1.0"
-description = "stonksAI decision service. For now: NSE/BSE announcement ingestion and a source-comparison poller."
+description = "stonksAI decision service: NSE/BSE announcement polling, event grouping, and LLM decisions on events."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []  # standard library only, so far
@@ -9,6 +9,7 @@ dependencies = []  # standard library only, so far
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.1"]  # the PostgreSQL driver
 documents = ["pypdf[crypto]>=4"]  # reading PDF text in the document test; crypto opens AES-encrypted PDFs
+decide = ["langgraph>=1.0", "pydantic>=2.7", "anthropic>=0.70", "pypdf[crypto]>=4"]  # the decision step
 
 [project.scripts]
 stonks-sources = "decision_service.cli:main"
@@ -19,3 +20,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["decision_service*"]
+
+[tool.setuptools.package-data]
+"decision_service.decide" = ["prompts/*.md"]

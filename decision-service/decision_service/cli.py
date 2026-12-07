@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from . import __version__
+from . import companysize as companysize_mod
 from . import documents as documents_mod
 from . import securities as securities_mod
 from .events import EventTracker, rebuild_events
@@ -408,6 +409,146 @@ def cmd_dbcheck(args) -> int:
     return 0
 
 
+def cmd_companysize(args) -> int:
+    from datetime import date
+
+    if args.download:
+        as_of = date.fromisoformat(args.download)
+        client = HttpClient(user_agent=args.user_agent, timeout=60.0)
+        try:
+            pdf = companysize_mod.download(as_of, client, args.out)
+        except RuntimeError as exc:
+            raise SystemExit(str(exc))
+        print(f"Downloaded {pdf}")
+    elif args.pdf:
+        pdf = Path(args.pdf)
+    else:
+        pdfs = companysize_mod.find_pdfs(args.out, securities_mod.DEFAULT_DIR)
+        if not pdfs:
+            raise SystemExit(f"No AMFI list in {args.out} or {securities_mod.DEFAULT_DIR}. Download it with "
+                             "--download 2026-12-31 (after AMFI publishes it), or pass --pdf <file>.")
+        pdf = pdfs[-1]
+    as_of = date.fromisoformat(args.as_of) if args.as_of else None
+    try:
+        out, rows = companysize_mod.import_pdf(pdf, args.out, as_of)
+    except ImportError:
+        raise SystemExit('Reading the AMFI PDF needs pypdf: py -m pip install "pypdf[crypto]"')
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+    gaps = companysize_mod.missing_ranks(rows)
+    categories = {c: sum(1 for r in rows if r["category"] == c) for c in ("Large", "Mid", "Small")}
+    print(f"Read {len(rows):,} companies from {pdf.name}: large cap {categories['Large']}, mid cap {categories['Mid']}, "
+          f"small cap {categories['Small']}" + (f"; ranks not read: {gaps[:10]}" if gaps else "; every rank read") + ".")
+    print(f"Saved {out}")
+    if Path(args.universe).exists():
+        universe = documents_mod.load_universe(args.universe)
+        securities = securities_mod.SecurityMaster.load_dir(securities_mod.DEFAULT_DIR)
+        sizes = companysize_mod.CompanySizes.load_dir(args.out)
+        missing = sorted(i for i in universe
+                         if sizes.get(i, securities.by_isin[i].nse_symbol if i in securities.by_isin else None) is None)
+        print(f"Universe ({args.universe}): {len(universe) - len(missing)} of {len(universe)} have a size"
+              + (f"; missing: {', '.join(missing[:10])}" if missing else "."))
+    return 0
+
+
+DECIDE_MISSING = "The decide step needs LangGraph, Pydantic and Anthropic's SDK: py -m pip install langgraph pydantic anthropic"
+
+
+def _decide_imports():
+    import importlib.util
+
+    missing = [name for name in ("langgraph", "pydantic", "anthropic") if importlib.util.find_spec(name) is None]
+    if missing and missing != ["anthropic"]:
+        raise SystemExit(f"{DECIDE_MISSING}\n(missing: {', '.join(missing)})")
+    return missing
+
+
+def cmd_decide(args) -> int:
+    require_db(args.db)
+    missing = _decide_imports()
+    from .decide.graph import Deps
+    from .decide.model import API_KEY_MISSING, AnthropicModel, FakeModel
+    from .decide.pricing import MODELS
+    from .decide.prompt import PROMPT_VERSION
+    from .decide.replay import run, select_events, summarize
+
+    universe = None
+    if args.universe != "all":
+        if not Path(args.universe).exists():
+            raise SystemExit(f"No universe file at {args.universe}. Pass --universe all to decide for every company.")
+        universe = documents_mod.load_universe(args.universe)
+    if args.model == "fake":
+        model = FakeModel()
+    else:
+        if "anthropic" in missing:
+            raise SystemExit(DECIDE_MISSING)
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            raise SystemExit(API_KEY_MISSING)
+        effort = None if args.effort == "default" else args.effort
+        model = AnthropicModel(MODELS[args.model], effort=effort, timeout=args.timeout)
+    sizes = companysize_mod.CompanySizes.load_dir(args.amfi_dir)
+    if not len(sizes):
+        print(f"No company sizes in {args.amfi_dir}, so the model is told 'Company size: not given'. "
+              "Run: py -m decision_service companysize")
+    securities = securities_mod.SecurityMaster.load_dir(args.securities_dir)
+    if not len(securities):
+        print(f"No security lists in {args.securities_dir}: the series (EQ, BE, ...) will be unknown, so nothing is "
+              "tradable. Run: py -m decision_service securities --download")
+    store = Store(args.db)
+    events = select_events(store, universe, args.limit, args.event)
+    if not events:
+        print("No events to decide: no non-routine events in that universe.")
+        store.close()
+        return 1
+    scope = "every company" if universe is None else f"{len(universe):,} companies in {args.universe}"
+    print(f"Deciding {len(events)} events ({scope}; the newest, in the order they happened) with {model.name}, "
+          f"prompt {PROMPT_VERSION}, as of when each was first seen. Spending stops at ${args.max_cost:g}.")
+    client = HttpClient(user_agent=args.user_agent, timeout=60.0)
+    deps = Deps(store=store, model=model, securities=securities, universe=universe, client=client, out_dir=args.out,
+                sizes=sizes)
+    results: list[dict] = []
+    try:
+        run(deps, events, mode="replay", again=args.again, results=results, max_cost=args.max_cost)
+    except KeyboardInterrupt:
+        print("\nStopped early.")
+    print()
+    print(summarize(store, model.name))
+    print("\nRead them with: py -m decision_service decisions" + ("" if args.model == "haiku" else f" --model {args.model}"))
+    store.close()
+    return 0
+
+
+def cmd_decisions(args) -> int:
+    require_db(args.db)
+    _decide_imports()
+    from .decide.pricing import MODELS
+    from .decide.prompt import PROMPT_VERSION
+    from .decide.replay import format_decision, summarize
+
+    model = MODELS.get(args.model, args.model)
+    store = Store(args.db)
+    if args.summary:
+        print(summarize(store, model))
+        store.close()
+        return 0
+    rows = [r for r in store.decisions(mode="replay", model=model)
+            if r["prompt_version"] == PROMPT_VERSION or args.all_prompts]
+    if args.event:
+        rows = [r for r in rows if r["event_id"] in set(args.event)]
+    elif not args.skipped:
+        rows = [r for r in rows if not r["skip_reason"]]
+    if args.action:
+        rows = [r for r in rows if r["action"] in args.action]
+    rows = rows[-args.limit:] if args.limit else rows
+    if not rows:
+        print(f"No decisions to show for {model} (prompt {PROMPT_VERSION}). Run: py -m decision_service decide")
+    for row in reversed(rows):
+        print(format_decision(row, store.get_event(row["event_id"])))
+        print()
+    store.close()
+    return 0
+
+
 def cmd_runs(args) -> int:
     require_db(args.db, "")
     store = Store(args.db)
@@ -492,6 +633,47 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", default=default_db(), help=DB_HELP)
     p.add_argument("-n", type=int, default=20, help="queries to time (default 20)")
     p.set_defaults(func=cmd_dbcheck)
+
+    from .decide.pricing import MODELS  # a plain dict; needs none of the decide extras
+
+    p = sub.add_parser("decide", help="decide recorded events with the LLM, as of when each was first seen")
+    p.add_argument("--db", default=default_db(), help=DB_HELP)
+    p.add_argument("--limit", type=int, default=20, help="newest events to decide (default 20)")
+    p.add_argument("--event", type=int, action="append", help="decide this event id (repeatable); ignores --limit")
+    p.add_argument("--model", choices=sorted(MODELS), default="haiku",
+                   help="haiku (Claude Haiku 5.5, default), sonnet (Claude Sonnet 5.5), or fake (no API call)")
+    p.add_argument("--effort", choices=["low", "medium", "high", "default"], default="medium",
+                   help="how much the model thinks first (default medium; 'default' leaves it to the API)")
+    p.add_argument("--universe", default=str(documents_mod.DEFAULT_UNIVERSE),
+                   help="file of ISINs to decide for, or 'all' (default: the Nifty 500 list)")
+    p.add_argument("--securities-dir", default=str(securities_mod.DEFAULT_DIR), help="folder with the security lists")
+    p.add_argument("--amfi-dir", default=str(companysize_mod.DEFAULT_DIR), help="folder with the imported AMFI sizes")
+    p.add_argument("--out", default=str(documents_mod.DEFAULT_OUT), help="folder for downloaded documents")
+    p.add_argument("--again", action="store_true", help="redo events this model and prompt already decided")
+    p.add_argument("--max-cost", type=float, default=1.0, help="stop once this many US dollars are spent (default 1)")
+    p.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for one model answer")
+    p.add_argument("--user-agent", default=DEFAULT_USER_AGENT)
+    p.set_defaults(func=cmd_decide)
+
+    p = sub.add_parser("companysize", help="import AMFI's half-yearly list of average market caps (company size)")
+    p.add_argument("--pdf", help="the AMFI PDF to import (default: the newest in data\\amfi or data\\securities)")
+    p.add_argument("--download", metavar="DATE", help="download the list for the half-year ending DATE (2026-12-31)")
+    p.add_argument("--as-of", help="the half-year's last day, if the file name doesn't say (2026-06-30)")
+    p.add_argument("--out", default=str(companysize_mod.DEFAULT_DIR), help="folder for the CSV (default data\\amfi)")
+    p.add_argument("--universe", default=str(documents_mod.DEFAULT_UNIVERSE), help="ISIN list to check coverage for")
+    p.add_argument("--user-agent", default=DEFAULT_USER_AGENT)
+    p.set_defaults(func=cmd_companysize)
+
+    p = sub.add_parser("decisions", help="read the recorded decisions")
+    p.add_argument("--db", default=default_db(), help=DB_HELP)
+    p.add_argument("--model", default="haiku", help="haiku, sonnet, fake, or a full model id (default haiku)")
+    p.add_argument("--limit", type=int, default=20, help="newest decisions to show (default 20; 0 for all)")
+    p.add_argument("--event", type=int, action="append", help="show the decision for this event id (repeatable)")
+    p.add_argument("--action", action="append", choices=["buy", "sell", "none"], help="only these actions")
+    p.add_argument("--skipped", action="store_true", help="include events the gate or the document step skipped")
+    p.add_argument("--all-prompts", action="store_true", help="include decisions made with earlier prompt versions")
+    p.add_argument("--summary", action="store_true", help="counts, tokens, cost and time instead of each decision")
+    p.set_defaults(func=cmd_decisions)
 
     p = sub.add_parser("runs", help="list recorded runs")
     p.add_argument("--db", default=default_db(), help=DB_HELP)

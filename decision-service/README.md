@@ -1,11 +1,12 @@
-# Decision service: announcement source comparison
+# Decision service
 
-This is the first piece of the decision service. It polls NSE and BSE announcement
-sources side by side and records when each one shows each filing, so the primary
-source can be chosen from measurements. The `Filing` model and the source adapters
-are what the LLM decision step will build on.
+The Python half of stonksAI. It polls NSE and BSE announcement sources side by side,
+records when each one shows each filing, groups the copies of a filing into one event,
+and decides each event with an LLM: is it news, which way should the price move, how
+far, and how sure. The decisions are recorded for paper trading; nothing here places orders.
 
-It uses only the Python standard library: nothing to install.
+The poller uses only the Python standard library. The database driver, PDF reading and
+the decision step each need a package (see Setup, Database and Decisions).
 
 ## What it measures
 
@@ -113,6 +114,9 @@ the close. To catch everything, keep it running past midnight: started at 09:00,
 | `py -m decision_service dbcheck` | Is the database reachable, how many rows each table has, and how long a round trip takes |
 | `py -m decision_service migrate` | Copy `data\sources.sqlite` into PostgreSQL (`--replace` empties the target first) |
 | `py -m decision_service documents` | Test downloading and reading the attachments of recorded events (see Document test) |
+| `py -m decision_service companysize` | Import AMFI's half-yearly market cap list, the company size the model is given (see Decisions) |
+| `py -m decision_service decide` | Decide the 20 newest non-routine Nifty 500 events with the LLM (see Decisions) |
+| `py -m decision_service decisions` | Read the recorded decisions (`--summary` for counts, tokens, cost and time) |
 | `py -m unittest discover -s tests -t .` | The tests |
 
 Options for `poll`:
@@ -292,6 +296,89 @@ Files go to `data\documents\nse` and `data\documents\bse`, and the full results 
 downloading them again (`--refetch` downloads them anyway). Ctrl+C stops it and still prints
 the summary.
 
+## Decisions
+
+The decision step takes one event and records one decision. It's a fixed LangGraph
+workflow with one model call, not an agent:
+
+```
+load -> gate -> document -> decide (one model call) -> rules -> record
+          \_ skip ____________\_ unreadable ____________________^
+```
+
+- **gate** (no LLM, no download): the company must be in the Nifty 500 and have an NSE
+  symbol, and the event mustn't be routine. Timing: seen on its session day between 09:15
+  and 15:00 IST, a trade would start today; seen before the open or for a later session
+  (evening, weekend), at the next open; seen at or after 15:00 on its session day, or after
+  the session, it's too late and skipped. Stocks outside the EQ series (BE, BZ, SME) still
+  get a decision, marked as not tradable intraday. Exchange holidays aren't modelled yet.
+- **document**: downloads the event's attachment once and keeps its text in the `documents`
+  table. It tries the NSE PDF, then the BSE PDF, then a ZIP, then NSE's XBRL form. A copy
+  that looks scanned is used only if no copy reads fully, and the model is told. Files are
+  saved under `data\documents`, shared with the document test.
+- **decide**: one request to Claude with the system prompt
+  (`decision_service\decide\prompts\decision_v1.md`) and a message with the company,
+  identifiers, company size (AMFI's average market cap, category and rank), when it was
+  filed and whether the market was open, when we're deciding and when a trade would start,
+  the company's filings of the 5 days before, and the document text (cut at 60,000
+  characters). The answer must follow a JSON schema (structured outputs): key facts, a short
+  explanation, relevant, new information, event type, direction, confidence 0-100, move size,
+  surprise against last quarter and last year, and horizon. A malformed answer is asked again
+  once, then counts as no trade; a refusal is recorded and not asked again.
+- **rules** (fixed, no LLM): buy or sell only if the answer is relevant, new, has a
+  direction, confidence is at least 70 and the stock is in the EQ series, and nothing else
+  has already bought or sold that company in the same session. One story often comes as
+  several filings (an agreement, then an open offer, then a presentation), so only the first
+  that qualifies acts. Everything else is `none`, with the reason.
+- **record**: one row in the `decisions` table per event, model and prompt version, with
+  the answer, the exact model output, tokens, cost and timings. Skips are recorded too.
+
+The prompt version is the file name plus a hash of its text (`decision_v1-1a2b3c4d`), so an
+edited prompt's decisions are never mixed with the old ones. Claude Haiku 5.5 and Sonnet 5.5
+don't accept a temperature setting, so a repeated call can answer a little differently;
+what was sent and what came back are stored, so every decision can be checked later.
+
+Setup, once:
+
+```powershell
+py -m pip install langgraph pydantic anthropic "pypdf[crypto]"
+py -m decision_service companysize    # reads data\securities\amfi_avg_mcap_30jun2026.pdf into data\amfi
+```
+
+and put `ANTHROPIC_API_KEY=...` in `.env` (never committed). Then:
+
+```powershell
+py -m decision_service decide --model fake    # a dry run: gate and documents, no API call, no cost
+py -m decision_service decide                 # the 20 newest events, Claude Haiku 5.5
+py -m decision_service decide --limit 0       # every recorded event (about 160 pass the gate today)
+py -m decision_service decide --event 1234    # one event (repeatable)
+py -m decision_service decide --model sonnet --limit 20   # the same events with Sonnet 5.5, to compare
+py -m decision_service decisions              # the latest 20 decisions in full
+py -m decision_service decisions --action buy --action sell
+py -m decision_service decisions --summary    # counts, tokens, cost, model time
+```
+
+Recorded events are decided as of when the poller first saw them (replay), so the gate
+treats them as it would have then, and in the order they happened, so the one-action rule
+picks the first filing of a story. An event already decided by the same model and prompt is
+skipped; `--again` decides it again. Spending stops at $1 a command (`--max-cost`). Haiku costs
+about $0.0015 a decision, so the 157 events that pass the gate in the recorded runs cost about $0.25.
+
+**Company size.** AMFI (the mutual fund industry body) lists every listed company's six-month
+average market cap twice a year, ranked, with SEBI's category: large cap (ranks 1-100), mid
+cap (101-250), small cap (251 on). The model uses it to weigh an order, a fund raise or a
+penalty against the company. It's an average and up to six months old: right for scale, not
+for valuation. The list for July-December comes out in early January:
+
+```powershell
+py -m decision_service companysize --download 2026-12-31    # once AMFI has published it
+```
+
+The import finds each company by ISIN, or by NSE symbol when the ISIN changed after a split.
+
+What's not here yet: deciding live as the poller finds events, and checking decisions
+against price moves (that needs prices from Kite, through the Java trading service).
+
 ## Reading the report
 
 - For each exchange, prefer the official source with no missed filings and an acceptable
@@ -348,7 +435,18 @@ decision_service/
   models.py      Filing: the record every later stage uses
   securities.py  company lists: ISIN, NSE symbol, BSE code, name
   events.py      event types, trading sessions, grouping copies into events
-  documents.py   the document test: download attachments, read PDFs and XBRL, estimate tokens
+  documents.py   downloading attachments and reading PDF, ZIP and XBRL text; the document test
+  companysize.py AMFI's average market cap list: download, read the PDF, look up a company
+  decide/        the decision step
+    gate.py        checks before any download: universe, symbol, routine, timing, series
+    document.py    which copy to read, download once, keep the text
+    prompt.py      the message per event; prompts/decision_v1.md is the system prompt
+    schema.py      the answer's fields (Pydantic) and the JSON schema sent to the API
+    model.py       Claude through Anthropic's SDK, and a fake model for tests and dry runs
+    pricing.py     model names and prices
+    rules.py       fixed rules from answer to action
+    graph.py       the LangGraph workflow and the decisions row
+    replay.py      deciding recorded events, and the summary
   sources/       one adapter per source; subclass Source and register it in sources/__init__.py
   http.py        gzip, conditional GET, timing
   poller.py      one thread per source, baseline + de-duplication, back-off, event grouping
@@ -358,8 +456,9 @@ decision_service/
 tests/           py -m unittest discover -s tests -t .
 ```
 
-## Next steps toward the decision service
+## Next steps
 
-Model exchange holidays in the trading session, download and extract the PDFs for events
-with status `new`, then add the LLM decision step. It takes an event rather than a single
-filing and moves its status from `new` to `deciding` to `decided`.
+1. Read a first batch of Haiku decisions by eye, adjust the prompt, and compare a sample with Sonnet.
+2. The Java Spring Boot trading service with Kite Connect: prices, then paper orders.
+3. Check decisions against price moves, and decide live as the poller finds events.
+4. Model exchange holidays in the trading session.
