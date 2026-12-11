@@ -126,6 +126,25 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(result.ok, ok, result.reason)
                 self.assertEqual(result.entry, entry)
 
+    def test_ignore_timing(self):
+        from datetime import timedelta as td
+
+        from decision_service.decide.gate import check
+
+        def gate(as_of, **kwargs):
+            return check(event_row(), "EQ", {AXIS}, as_of, **kwargs)
+
+        late = THU.replace(hour=15, minute=10)
+        self.assertFalse(gate(late).ok)
+        result = gate(late, ignore_timing=True)
+        self.assertTrue(result.ok)
+        self.assertEqual((result.entry, result.timing_note), ("today", "too late: seen after 15:00 on its session day"))
+        over = gate(THU + timedelta(days=1), ignore_timing=True)
+        self.assertEqual(over.timing_note, "too late: its session (19 Nov) had already closed")
+        stale = gate(THU.replace(hour=11), max_lag=td(minutes=30), ignore_timing=True)
+        self.assertEqual(stale.timing_note, "stale: 60 min after it could first be traded (limit 30 min)")
+        self.assertIsNone(gate(THU.replace(hour=10, minute=5), max_lag=td(minutes=30), ignore_timing=True).timing_note)
+
     def test_universe_symbol_and_routine(self):
         self.assertIn("universe", self.check(THU, company_id="INE000000001").reason)
         self.assertTrue(self.check(THU, universe=None, company_id="INE000000001").ok)
@@ -165,6 +184,18 @@ class RuleTests(unittest.TestCase):
                 self.assertEqual(self.apply(**changes), ("none", reason))
         self.assertEqual(self.apply(direction="down", config=RuleConfig(allow_short=False))[0], "none")
         self.assertIn("BE series", self.apply(series="BE")[1])
+
+    def test_late_decisions_never_act(self):
+        from decision_service.decide.gate import GateResult
+        from decision_service.decide.rules import RuleConfig, apply
+        from decision_service.decide.schema import Decision
+
+        note = "too late: seen after 15:00 on its session day"
+        gate = GateResult(True, None, "today", "EQ", True, timing_note=note)
+        self.assertEqual(apply(Decision.model_validate(answer()), gate, RuleConfig()),
+                         ("none", f"would buy (up at 80% confidence, entry today), but {note} (timing check off)"))
+        self.assertEqual(apply(Decision.model_validate(answer(relevant=False)), gate, RuleConfig()),
+                         ("none", f"not relevant; also {note} (timing check off)"))
 
     def test_one_action_per_company_and_session(self):
         from decision_service.decide.gate import GateResult
@@ -276,9 +307,9 @@ class DocumentChoiceTests(unittest.TestCase):
         self.assertEqual(info["chars"], len(text))
 
 
-@unittest.skipUnless(HAS_DEPS and HAS_PYPDF, "needs langgraph, pydantic and pypdf")
-class FlowTests(unittest.TestCase):
-    """The whole graph on a real store, with a fake model and a fake web server."""
+class FlowFixture:
+    """A store with Axis Bank events and the pieces to decide them: a fake model and a fake web server.
+    Shared by FlowTests here, the live tests and the PostgreSQL tests."""
 
     NSE_URL = "https://nsearchives.nseindia.com/corporate/AXIS_RESULTS.pdf"
     BSE_URL = "https://www.bseindia.com/xml-data/corpfiling/AttachLive/axis-results.pdf"
@@ -287,12 +318,14 @@ class FlowTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.use_store(Store(Path(self.tmp.name) / "db.sqlite"), Path(self.tmp.name))
 
-    def use_store(self, store, directory: Path):
-        """Also called by the PostgreSQL tests, to run these same tests on a PostgreSQL store."""
+    def use_store(self, store, directory: Path, target=None):
+        """Also called by the PostgreSQL tests, to run these same tests on a PostgreSQL store.
+        target: what Store() opens to reach the same database (default: directory/db.sqlite)."""
         from .test_documents import make_pdf
 
         self.dir = directory
         self.store = store
+        self.target = target or directory / "db.sqlite"
         self.securities = master()
         self.tracker = EventTracker(self.store, self.securities, run_id=self.store.start_run(["nse_rss", "bse_rss"]))
         self.make_pdf = make_pdf
@@ -333,6 +366,11 @@ class FlowTests(unittest.TestCase):
 
         return Deps(store=self.store, model=model, securities=self.securities, universe={AXIS}, client=client,
                     out_dir=self.dir / "documents", clock=lambda: THU + timedelta(minutes=1))
+
+
+@unittest.skipUnless(HAS_DEPS and HAS_PYPDF, "needs langgraph, pydantic and pypdf")
+class FlowTests(FlowFixture, unittest.TestCase):
+    """The whole graph on a real store, with a fake model and a fake web server."""
 
     def test_results_event_is_decided_and_recorded(self):
         from decision_service.decide.graph import build_graph, run_event

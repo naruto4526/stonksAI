@@ -5,7 +5,9 @@
                      \\-> decide (one model call) -> rules -----> record
 
 Every event ends with one decisions row: a skip with its reason, a model error, or a verdict with
-the action the fixed rules chose. Nothing here places orders.
+the action the fixed rules chose. The one exception is a live first attempt whose document can't
+be read yet: it ends with no row ("deferred"), so the live decider can try again a minute later,
+when the other exchange's copy has usually arrived. Nothing here places orders.
 """
 
 from __future__ import annotations
@@ -43,6 +45,8 @@ class State(TypedDict, total=False):
     skip_reason: str
     times: dict
     decision_id: int
+    allow_retry: bool  # live first attempts: an unreadable document defers instead of recording a skip
+    deferred: bool
 
 
 @dataclass
@@ -57,6 +61,9 @@ class Deps:
     clock: Callable[[], datetime] = utcnow
     recent_days: int = 5
     sizes: CompanySizes | None = None  # AMFI's average market caps; None leaves "Company size: not given"
+    max_lag: timedelta | None = None  # live: skip news that could be traded today but is older than this
+    over_budget: Callable[[], str | None] | None = None  # live: a reason when the day's spending cap is reached
+    ignore_timing: bool = False  # decide late and stale news too, without acting on it (gate.py)
 
 
 def _recent_lines(deps: Deps, event: dict) -> list[str]:
@@ -92,16 +99,24 @@ def build_graph(deps: Deps):
     def gate(state: State) -> State:
         event = state["event"]
         security = deps.securities.by_isin.get(event["isin"] or event["company_id"])
-        result = check(event, security.series if security else None, deps.universe, from_iso(state["as_of"]))
+        result = check(event, security.series if security else None, deps.universe, from_iso(state["as_of"]),
+                       max_lag=deps.max_lag, ignore_timing=deps.ignore_timing)
         update: State = {"gate": result.as_dict()}
         if not result.ok:
             update["skip_reason"] = result.reason
+        elif deps.over_budget is not None:
+            reason = deps.over_budget()
+            if reason:
+                update["gate"] = {**result.as_dict(), "ok": False, "reason": reason}
+                update["skip_reason"] = reason
         return update
 
     def document(state: State) -> State:
         doc = document_mod.get_document(deps.store, state["event_id"], deps.client, deps.out_dir)
         times = {**state["times"], "document_ready_at": to_iso(deps.clock())}
         if "error" in doc:
+            if state.get("allow_retry"):
+                return {"document": doc, "times": times, "deferred": True}
             return {"document": doc, "times": times, "skip_reason": f"document unreadable: {doc['error']}"[:500]}
         return {"document": doc, "times": times}
 
@@ -193,8 +208,9 @@ def build_graph(deps: Deps):
     graph.add_edge("load", "gate")
     graph.add_conditional_edges("gate", lambda s: "document" if s["gate"]["ok"] else "record",
                                 {"document": "document", "record": "record"})
-    graph.add_conditional_edges("document", lambda s: "record" if s.get("skip_reason") else "decide",
-                                {"decide": "decide", "record": "record"})
+    graph.add_conditional_edges(
+        "document", lambda s: "end" if s.get("deferred") else "record" if s.get("skip_reason") else "decide",
+        {"decide": "decide", "record": "record", "end": END})
     graph.add_edge("decide", "rules")
     graph.add_edge("rules", "record")
     graph.add_edge("record", END)
@@ -202,8 +218,9 @@ def build_graph(deps: Deps):
 
 
 def run_event(deps: Deps, graph, event_id: int, mode: str = "replay", as_of: str | None = None,
-              again: bool = False) -> dict:
-    """Decide one event, unless this model and prompt already decided it (again=True redoes it)."""
+              again: bool = False, allow_retry: bool = False) -> dict:
+    """Decide one event, unless this model and prompt already decided it (again=True redoes it).
+    as_of None means now (deps.clock). allow_retry: see the module docstring."""
     existing = deps.store.find_decision(event_id, mode, deps.model.name, PROMPT_VERSION)
     if existing is not None:
         if not again:
@@ -212,4 +229,6 @@ def run_event(deps: Deps, graph, event_id: int, mode: str = "replay", as_of: str
     start: State = {"event_id": event_id, "mode": mode}
     if as_of:
         start["as_of"] = as_of
+    if allow_retry:
+        start["allow_retry"] = True
     return dict(graph.invoke(start))

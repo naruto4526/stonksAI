@@ -20,7 +20,19 @@ def apply(decision: Decision | None, gate: GateResult, config: RuleConfig, earli
     earlier: a buy or sell already taken on the same company in the same session (a decisions row).
     One story often arrives as several filings (an agreement, an open offer, a presentation), so
     only the first that qualifies acts.
+
+    An event that only got this far because the timing check was off (gate.timing_note) never
+    acts: the reason says what it would have done.
     """
+    action, reason = _apply(decision, gate, config, earlier)
+    if gate.timing_note and action in ("buy", "sell"):
+        return "none", f"would {action} ({reason}), but {gate.timing_note} (timing check off)"
+    if gate.timing_note:
+        return "none", f"{reason}; also {gate.timing_note} (timing check off)"
+    return action, reason
+
+
+def _apply(decision: Decision | None, gate: GateResult, config: RuleConfig, earlier: dict | None) -> tuple[str, str]:
     if decision is None:
         return "none", "no valid decision"
     if not decision.relevant:

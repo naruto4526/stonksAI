@@ -19,6 +19,7 @@ import threading
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
+from .holidays import is_trading_day
 from .models import Filing
 from .securities import SecurityMaster
 from .timeutil import IST, from_iso, to_iso, utcnow
@@ -132,16 +133,16 @@ def classify(subject: str | None, headline: str | None) -> str:
 def trading_session(moment: datetime) -> tuple[date, bool]:
     """The session the news can first be traded in, and whether it arrived during market hours.
 
-    Weekends roll forward to Monday. Exchange holidays aren't modelled yet.
+    Weekends and NSE holidays (holidays.py) roll forward to the next trading day.
     """
     local = moment.astimezone(IST)
     day, clock = local.date(), local.time()
-    if day.weekday() < 5 and MARKET_OPEN <= clock <= MARKET_CLOSE:
+    if is_trading_day(day) and MARKET_OPEN <= clock <= MARKET_CLOSE:
         return day, True
-    if day.weekday() < 5 and clock < MARKET_OPEN:
+    if is_trading_day(day) and clock < MARKET_OPEN:
         return day, False
     day += timedelta(days=1)
-    while day.weekday() >= 5:
+    while not is_trading_day(day):
         day += timedelta(days=1)
     return day, False
 

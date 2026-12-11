@@ -155,26 +155,39 @@ class PostgresStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.save_decision(**fields, price_target=900)
 
-    @unittest.skipUnless(all(importlib.util.find_spec(m) for m in ("langgraph", "pydantic", "pypdf")),
-                         "needs langgraph, pydantic and pypdf")
-    def test_decision_flow_on_postgres(self):
-        """The decision-flow tests from test_decide, each on its own fresh PostgreSQL schema."""
-        from .test_decide import FlowTests
-
-        names = [n for n in dir(FlowTests) if n.startswith("test_") and "command" not in n]
-        self.assertGreaterEqual(len(names), 4)
+    def run_fixture_tests(self, cls, minimum: int):
+        """Each test of a FlowFixture class, on its own fresh PostgreSQL schema."""
+        names = [n for n in dir(cls) if n.startswith("test_") and "command" not in n]
+        self.assertGreaterEqual(len(names), minimum)
         for name in names:
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
                 schema = "test_" + secrets.token_hex(4)
                 self.admin.execute(f"CREATE SCHEMA {schema}")
-                store = Store(in_schema(URL, schema))
+                target = in_schema(URL, schema)
+                store = Store(target)
                 try:
-                    case = FlowTests(name)
-                    case.use_store(store, Path(tmp))
+                    case = cls(name)
+                    case.use_store(store, Path(tmp), target)
                     getattr(case, name)()
                 finally:
                     store.close()
                     self.admin.execute(f"DROP SCHEMA {schema} CASCADE")
+
+    @unittest.skipUnless(all(importlib.util.find_spec(m) for m in ("langgraph", "pydantic", "pypdf")),
+                         "needs langgraph, pydantic and pypdf")
+    def test_decision_flow_on_postgres(self):
+        """The decision-flow tests from test_decide."""
+        from .test_decide import FlowTests
+
+        self.run_fixture_tests(FlowTests, 4)
+
+    @unittest.skipUnless(all(importlib.util.find_spec(m) for m in ("langgraph", "pydantic", "pypdf")),
+                         "needs langgraph, pydantic and pypdf")
+    def test_live_decider_on_postgres(self):
+        """The live-decider tests from test_live: claims, the race between two connections, retries, budget."""
+        from .test_live import LiveDeciderTests
+
+        self.run_fixture_tests(LiveDeciderTests, 8)
 
 
 if __name__ == "__main__":

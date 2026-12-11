@@ -3,7 +3,8 @@
 The Python half of stonksAI. It polls NSE and BSE announcement sources side by side,
 records when each one shows each filing, groups the copies of a filing into one event,
 and decides each event with an LLM: is it news, which way should the price move, how
-far, and how sure. The decisions are recorded for paper trading; nothing here places orders.
+far, and how sure. It decides recorded events (replay) or live, as the poller finds them.
+The decisions are recorded for paper trading; nothing here places orders.
 
 The poller uses only the Python standard library. The database driver, PDF reading and
 the decision step each need a package (see Setup, Database and Decisions).
@@ -17,6 +18,14 @@ the decision step each need a package (see Setup, Database and Decisions).
 - **NSE vs BSE:** for the same company's filing, which exchange published it first.
 - **Cost:** response time, how often the feed answered "not modified", and the projected
   download for a 6.5-hour session.
+
+**The baseline.** The NSE and BSE feeds hold the whole day's filings since midnight IST (by
+late evening about 1,300 on NSE and 1,050 on BSE). A source's first successful poll in a run
+takes all of them as the baseline: they're recorded and grouped into events, marked
+`backlog`, and left out of the lag figures, since they were published before the run began.
+Every later poll keeps only items that source hasn't shown before in this run (and an
+unchanged feed answers "not modified" without a body). A restart takes a new baseline;
+filings already linked to an event are recognised and go back to it, so nothing is doubled.
 
 ## Sources
 
@@ -62,7 +71,7 @@ py -m pip install "psycopg[binary]"         # the PostgreSQL driver
 docker compose up -d                        # PostgreSQL 17 on 127.0.0.1:15432 (POSTGRES_PORT in .env), data in the stonks-pgdata volume
 docker compose ps                           # wait until it says "healthy"
 py -m decision_service migrate              # copy data\sources.sqlite into Postgres
-py -m unittest tests.test_postgres -v       # 5 tests against Postgres, each in a throwaway schema
+py -m unittest tests.test_postgres -v       # 8 tests against Postgres, each in a throwaway schema
 ```
 
 `.env` holds the database password, generated on this PC; git ignores it, and `.env.example`
@@ -116,7 +125,9 @@ the close. To catch everything, keep it running past midnight: started at 09:00,
 | `py -m decision_service documents` | Test downloading and reading the attachments of recorded events (see Document test) |
 | `py -m decision_service companysize` | Import AMFI's half-yearly market cap list, the company size the model is given (see Decisions) |
 | `py -m decision_service decide` | Decide the 20 newest non-routine Nifty 500 events with the LLM (see Decisions) |
-| `py -m decision_service decisions` | Read the recorded decisions (`--summary` for counts, tokens, cost and time) |
+| `py -m decision_service poll --decide` | Poll and decide new events live (see Live decisions) |
+| `py -m decision_service worker` | Decide new events live from the database, without polling |
+| `py -m decision_service decisions` | Read the recorded decisions (`--mode live` for live ones, `--summary` for counts, tokens, cost and time) |
 | `py -m unittest discover -s tests -t .` | The tests |
 
 Options for `poll`:
@@ -218,9 +229,11 @@ its news time.
   and count as routine, except board-meeting notices about a buyback, bonus, split,
   dividend, fund raise or merger. Routine filings get status `routine`, so the decision
   step can skip them.
-- **Trading session:** a filing between 09:15 and 15:30 on a weekday belongs to that day;
-  before the open, to the same day; after the close or at a weekend, to the next weekday.
-  Exchange holidays are not modelled yet.
+- **Trading session:** a filing between 09:15 and 15:30 on a trading day belongs to that day;
+  before the open, to the same day; after the close, at a weekend or on an NSE holiday, to the
+  next trading day. The 2026 holidays are built in (`holidays.py`, from NSE's circulars); add
+  later years to `data\securities\nse_holidays.txt`, one `YYYY-MM-DD  name` per line, once NSE
+  publishes them (usually in December). The poll and worker commands warn when they're missing.
 - **Seen before:** a filing already linked to an event is recognised exactly and goes
   straight back to that event. NSE's `.in` and `.com` feeds carry the same items, and
   every restart re-reads the day. The identity is the exchange plus the item's
@@ -267,7 +280,8 @@ py -m decision_service events --rebuild --run 3     # regroup run 3 and every la
 ```
 
 `poll --no-events` turns grouping off. Runs recorded before this existed have no events
-until you run `events --rebuild` once.
+until you run `events --rebuild` once. Rebuilding renumbers events, so it refuses when
+decisions refer to them; `--force` rebuilds anyway and deletes those decisions.
 
 ## Document test
 
@@ -311,7 +325,9 @@ load -> gate -> document -> decide (one model call) -> rules -> record
   and 15:00 IST, a trade would start today; seen before the open or for a later session
   (evening, weekend), at the next open; seen at or after 15:00 on its session day, or after
   the session, it's too late and skipped. Stocks outside the EQ series (BE, BZ, SME) still
-  get a decision, marked as not tradable intraday. Exchange holidays aren't modelled yet.
+  get a decision, marked as not tradable intraday. Live decisions also skip news that could
+  be traded today but is more than 30 minutes past the moment it could first be traded (the
+  filing, or the open for a filing made before it): the price has probably moved.
 - **document**: downloads the event's attachment once and keeps its text in the `documents`
   table. It tries the NSE PDF, then the BSE PDF, then a ZIP, then NSE's XBRL form. A copy
   that looks scanned is used only if no copy reads fully, and the model is told. Files are
@@ -376,8 +392,166 @@ py -m decision_service companysize --download 2026-12-31    # once AMFI has publ
 
 The import finds each company by ISIN, or by NSE symbol when the ISIN changed after a split.
 
-What's not here yet: deciding live as the poller finds events, and checking decisions
-against price moves (that needs prices from Kite, through the Java trading service).
+What's not here yet: checking decisions against price moves (that needs prices from Kite,
+through the Java trading service).
+
+## Live decisions
+
+`poll --decide` polls as usual and decides each new event as it appears, with the same
+decision flow as replay, as of now:
+
+```bash
+py -m decision_service poll --decide --decide-model fake   # a dry run: everything but the model call
+py -m decision_service poll --decide                       # Claude Haiku 5.5, up to $2 a day
+py -m decision_service decisions --mode live               # what it decided
+py -m decision_service decisions --mode live --summary
+```
+
+The events table is the queue. A new event that isn't routine has status `new`. A decision
+thread claims it (`deciding`; only one claimant can win, across threads and processes),
+decides it and marks it `decided`, or `failed` if something broke, which means no trade.
+Events of companies outside the Nifty 500 are marked `out_of_scope` and get no decision row.
+The tracker still adds late copies to a claimed event but never reopens it.
+
+- **When:** a sweep runs every 5 seconds and whenever the poller records new filings. It
+  takes events of today's session or later, so events from earlier days are left alone.
+  Events already waiting at startup (last evening's filings, say) are decided too.
+- **Order:** news that could be traded now comes first, then after-hours news, which has
+  until 09:15. Three decisions run in parallel (`--decide-workers`).
+- **A document that can't be read yet:** the first try waits a minute instead of recording a
+  skip, by when the other exchange's copy has usually arrived. The second try records
+  whatever happens.
+- **Stale news:** skipped when it is more than 30 minutes past the moment it could first be
+  traded (`--max-lag`, 0 for no limit).
+- **Trying it out of hours:** after 15:00 on its session day, news is skipped as too late.
+  `--ignore-timing` sends late and stale news to the model anyway, to try the whole flow
+  after hours; such decisions are never acted on: their action is `none`, with a reason like
+  `would buy (up at 80% confidence, entry today), but too late: seen after 15:00 on its
+  session day (timing check off)`. `decide` (replay) takes it too.
+- **Spending:** once the day's live model calls cost `--daily-budget` dollars (default 2),
+  events are recorded as skipped without a call. Haiku costs about $0.0013 a decision.
+- **Crashes:** an event left in `deciding` for 10 minutes goes back to `new`.
+- **Output:** one line per decision, e.g.
+  `14:31:05  event #7350  APLAPOLLO  merger_acquisi up 75% large -> BUY now | 24 s after filing, model 5.1 s`;
+  decision counts in the heartbeat; a LIVE DECISIONS summary after the report, with the time
+  from first seen to decision and from filing to decision.
+
+`py -m decision_service worker` does the deciding alone, reading new events from the
+database; run it beside `poll` (without `--decide`), or several of them, e.g. as separate
+containers later. It takes the same options without the `decide-` prefix (`--model`,
+`--workers`).
+
+### The live commands, step by step
+
+#### `py -m unittest discover -s tests -t .`
+
+Runs every test. Run it from `decision-service`: `-s tests` says where the `test_*.py` files
+are, and `-t .` makes this folder the top level so `tests` imports as a package (from another
+folder it fails with "Start directory is not importable").
+
+- **What it checks:** the sources and the poller, against a small feed server the tests start
+  on this PC; grouping filings into events and trading sessions, holidays included; reading
+  PDFs, ZIPs and XBRL; reading AMFI's list; the decision flow with a stand-in model; the live
+  decider (claims, two connections racing for one event, the retry, the budget, the stale
+  limit, `--ignore-timing`); and the commands end to end, `poll --decide` included.
+- **What it doesn't touch:** no exchange websites, no Claude API calls, no cost. Each test
+  works in its own temporary SQLite file, so your recorded data is left alone.
+- **PostgreSQL tests** run when `STONKS_DB` (or `STONKS_TEST_DB`) points at PostgreSQL and
+  the container answers. Each works in a throwaway schema inside the database and drops it
+  afterwards. With Docker stopped they're skipped, with a message saying so.
+- **Decision tests** need LangGraph, Pydantic and pypdf; without them they're skipped.
+- **Expect** the last line to be `OK` (130 tests on 11 Dec 2026, with Docker running and the
+  packages installed). Skipped tests are fine; `FAILED` or `ERROR` is not.
+
+#### `py -m decision_service poll --decide --decide-model fake`
+
+A dry run of live deciding: everything is real except the model.
+
+1. **Start-up:** reads `.env` (the database address) and any extra holidays, loads the Nifty
+   500 list, the security lists (for each stock's NSE series) and the AMFI company sizes,
+   and opens a second database connection for deciding. `fake` needs no API key.
+2. **Polling:** starts a run and polls the three default sources, one thread each: `nse_rss`
+   every 5 s, `bse_rss` every 20 s and `nse_rss_legacy` every 60 s. Each source's first poll
+   is its baseline (see What it measures). Every new filing is printed, recorded and grouped
+   into an event.
+3. **Deciding:** three decision threads take new events as described above. Companies outside
+   the Nifty 500 are set aside. The gate checks the NSE symbol, routine filings, timing and the
+   day's spending. The event's PDF is downloaded once (kept in `data\documents`) and its text
+   read, and the message for the model is built: company, size, timing, the company's filings
+   of the last 5 days, and the document.
+4. **The model step** is the stand-in `fake`: it answers at once, for free, and always says
+   "not relevant, no direction", so every action is `none`.
+5. **Recording:** each decision is saved in the `decisions` table (mode `live`, model `fake`)
+   and printed as one line; the event's status becomes `decided`.
+6. **Stopping:** a heartbeat line every 60 s. At the end (Ctrl+C, or `--duration 30m`), the
+   poller's report, then a LIVE DECISIONS summary.
+
+It shows that the feeds, grouping, gate, downloads, PDF reading and database writes work on
+real filings, at no cost. It can't show how good the verdicts are. The events it decides are
+marked `decided`, so a real run started later won't decide them again (`todo.md`, item E).
+Read its decisions with `decisions --mode live --model fake`.
+
+#### `py -m decision_service poll --decide`
+
+The same, with Claude Haiku 5.5 as the model (the default; `--decide-model sonnet` for Sonnet
+5.5). It needs `ANTHROPIC_API_KEY` in `.env` and the packages from Setup. Each decision is one
+API call, about 5 seconds and $0.0013. The fixed rules then turn the verdict into buy, sell or
+none: buy or sell only when it is relevant and new, has a direction, has confidence of at least
+70, the stock is in the EQ series, and nothing has acted on that company this session yet.
+
+A buy or sell is a recorded decision, nothing more: nothing here places orders or tracks
+prices. That is the trading service's job, later. Defaults: 3 decision threads
+(`--decide-workers`), $2 a day (`--daily-budget`), stale after 30 minutes (`--max-lag`). Ctrl+C
+stops it, waiting up to 30 seconds for decisions in progress; `--duration 6h45m` stops it by itself.
+
+#### `py -m decision_service decisions --mode live`
+
+Reads live decisions back from the database; it decides nothing and calls nothing. By default
+it shows Haiku's decisions (`--model fake` for a dry run's, `--model sonnet`), made with the
+current prompt version (`--all-prompts` for older ones), only those where the model was called
+(`--skipped` adds the skips), the latest 20 (`--limit 50`, or 0 for all), newest first. Each one
+shows:
+
+- the decision and event numbers, company and NSE symbol;
+- the model's event type, whether it is relevant and new, direction, confidence, move size,
+  horizon, and the surprise against last quarter and last year (results only);
+- the action and its reason;
+- the key facts and the explanation.
+
+`--action buy --action sell` shows only trades; `--event 7350` shows one event. Without
+`--mode live` it shows the replay decisions made by `decide`.
+
+#### `py -m decision_service decisions --mode live --summary`
+
+The same decisions counted instead of listed: every live decision so far by this model and
+prompt version, not only today's. Events, skips by reason, decided, model errors; relevant and
+new; directions; actions; the model's event types; tokens per decision and total cost; model
+time per decision (median and 90th percentile). The time from filing to decision is in the LIVE
+DECISIONS summary at the end of each `poll --decide` run.
+
+#### `--ignore-timing`
+
+Works with `poll --decide`, `worker` and `decide`. Normally the gate skips news, without
+calling the model, when there is no time left to act on it:
+
+- **too late:** seen at or after 15:00 on its session day (too late to open an intraday
+  position), or after its session ended;
+- **stale** (live only): more than 30 minutes (`--max-lag`) past the moment it could first be
+  traded, i.e. the filing, or the open for a filing made before it.
+
+With `--ignore-timing` those events go to the model anyway, so the whole flow can be tried
+outside market hours. Everything else still applies: the Nifty 500, the NSE symbol, routine
+filings and the daily budget, and a real model costs the same. The decision is recorded like
+any other, but its action is always `none`, and the reason says what would have happened:
+
+```
+would buy (up at 80% confidence, entry today), but too late: seen after 15:00 on its session day (timing check off)
+not relevant; also too late: seen after 15:00 on its session day (timing check off)
+```
+
+So nothing decided out of hours can look like a trade signal. From 15:30, new filings belong to
+the next session and are decided normally, without the flag; the flag matters for filings made
+between 15:00 and 15:30, and for anything from earlier in the day.
 
 ## Reading the report
 
@@ -447,6 +621,8 @@ decision_service/
     rules.py       fixed rules from answer to action
     graph.py       the LangGraph workflow and the decisions row
     replay.py      deciding recorded events, and the summary
+    live.py        deciding new events as they appear: queue, threads, retries, budget
+  holidays.py    NSE trading holidays
   sources/       one adapter per source; subclass Source and register it in sources/__init__.py
   http.py        gzip, conditional GET, timing
   poller.py      one thread per source, baseline + de-duplication, back-off, event grouping
@@ -458,7 +634,7 @@ tests/           py -m unittest discover -s tests -t .
 
 ## Next steps
 
-1. Read a first batch of Haiku decisions by eye, adjust the prompt, and compare a sample with Sonnet.
-2. The Java Spring Boot trading service with Kite Connect: prices, then paper orders.
-3. Check decisions against price moves, and decide live as the poller finds events.
-4. Model exchange holidays in the trading session.
+1. A day of live decisions on Haiku; read them by eye and adjust the prompt.
+2. The Java Spring Boot trading service with Kite Connect: prices, then paper orders from the
+   live decisions.
+3. Check decisions against price moves, and set the confidence threshold from the results.

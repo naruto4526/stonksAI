@@ -475,6 +475,65 @@ class Store:
             (company_id, session_date, mode, model, prompt_version),
         )
 
+    # The live queue: events.status goes new -> deciding -> decided (or failed, out_of_scope).
+    # The tracker still attaches late copies to a claimed event but never reopens it.
+    def claim_event(self, event_id: int) -> bool:
+        """Take a new event for deciding. Only one caller can win, across threads and processes."""
+        with self._lock, self._tx():
+            cursor = self._run("UPDATE events SET status = 'deciding', updated_at = ? WHERE id = ? AND status = 'new'",
+                               (to_iso(utcnow()), event_id))
+            return cursor.rowcount == 1
+
+    def set_event_status(self, event_id: int, status: str, expect: str | None = None) -> bool:
+        sql, params = "UPDATE events SET status = ?, updated_at = ? WHERE id = ?", [status, to_iso(utcnow()), event_id]
+        if expect is not None:
+            sql += " AND status = ?"
+            params.append(expect)
+        with self._lock, self._tx():
+            return self._run(sql, tuple(params)).rowcount == 1
+
+    def release_stale_claims(self, before: str, keep: set[int] | frozenset = frozenset()) -> list[int]:
+        """Put events claimed before `before` (ISO UTC) back to new: their decider probably died.
+        `keep`: events this process is still working on."""
+        rows = self._query("SELECT id FROM events WHERE status = 'deciding' AND updated_at < ?", (before,))
+        released = []
+        for row in rows:
+            if row["id"] not in keep and self.set_event_status(row["id"], "new", expect="deciding"):
+                released.append(row["id"])
+        return released
+
+    def pending_events(self, since_session: str) -> list[Row]:
+        """New (not routine, not yet claimed) events for sessions on or after since_session."""
+        return self._query("SELECT * FROM events WHERE status = 'new' AND session_date >= ? ORDER BY news_time, id",
+                           (since_session,))
+
+    def spent_since(self, since: str, mode: str = "live") -> float:
+        rows = self._query("SELECT SUM(cost_usd) AS spent FROM decisions WHERE mode = ? AND started_at >= ?",
+                           (mode, since))
+        return float(rows[0]["spent"] or 0.0) if rows else 0.0
+
+    def decisions_since(self, since: str, mode: str = "live", model: str | None = None) -> list[Row]:
+        sql, params = "SELECT * FROM decisions WHERE mode = ? AND started_at >= ?", [mode, since]
+        if model:
+            sql += " AND model = ?"
+            params.append(model)
+        return self._query(sql + " ORDER BY id", tuple(params))
+
+    def decisions_for_runs(self, from_run: int | None = None) -> int:
+        """How many decisions refer to events first seen in from_run or later (all runs if None)."""
+        rows = self._query(
+            "SELECT COUNT(*) AS n FROM decisions d JOIN events e ON e.id = d.event_id WHERE e.first_run_id >= ?",
+            (from_run or 0,))
+        return int(rows[0]["n"]) if rows else 0
+
+    def delete_decisions_for_runs(self, from_run: int | None = None) -> int:
+        """Delete the decisions and documents of events first seen in from_run or later."""
+        with self._lock, self._tx():
+            subquery = "SELECT id FROM events WHERE first_run_id >= ?"
+            removed = self._run(f"DELETE FROM decisions WHERE event_id IN ({subquery})", (from_run or 0,)).rowcount
+            self._run(f"DELETE FROM documents WHERE event_id IN ({subquery})", (from_run or 0,))
+            return removed
+
     def delete_decision(self, decision_id: int) -> None:
         with self._lock, self._tx():
             self._run("DELETE FROM decisions WHERE id = ?", (decision_id,))

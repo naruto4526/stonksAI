@@ -14,11 +14,13 @@ import os
 import re
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 
 from . import __version__
 from . import companysize as companysize_mod
 from . import documents as documents_mod
+from . import holidays as holidays_mod
 from . import securities as securities_mod
 from .events import EventTracker, rebuild_events
 from .http import DEFAULT_USER_AGENT, HttpClient
@@ -26,7 +28,7 @@ from .poller import Poller
 from .report import build_report, format_report
 from .sources import DEFAULT_SOURCES, SOURCES, Source
 from .store import TABLES, Store, copy_database, describe_target, is_postgres_url
-from .timeutil import fmt_ist, from_iso, utcnow
+from .timeutil import fmt_ist, from_iso, to_iso, utcnow
 
 DEFAULT_DB = Path("data") / "sources.sqlite"
 DB_HELP = "SQLite file or postgresql:// URL (default: STONKS_DB from the environment or .env, else data/sources.sqlite)"
@@ -126,6 +128,121 @@ def cmd_sources(_args) -> int:
     return 0
 
 
+def _build_live(args):
+    """A LiveDecider with its own database connection, or SystemExit saying what's missing.
+    Built before polling starts, so a missing key or package stops the command at once."""
+    missing = _decide_imports()
+    from .decide.graph import Deps
+    from .decide.live import LiveConfig, LiveDecider, format_result
+    from .decide.model import API_KEY_MISSING, AnthropicModel, FakeModel
+    from .decide.pricing import MODELS
+
+    universe = None
+    if args.universe != "all":
+        if not Path(args.universe).exists():
+            raise SystemExit(f"No universe file at {args.universe}. Pass --universe all to decide for every company.")
+        universe = documents_mod.load_universe(args.universe)
+    if args.model == "fake":
+        model = FakeModel()
+    else:
+        if "anthropic" in missing:
+            raise SystemExit(DECIDE_MISSING)
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            raise SystemExit(API_KEY_MISSING)
+        model = AnthropicModel(MODELS[args.model], effort=None if args.effort == "default" else args.effort)
+    sizes = companysize_mod.CompanySizes.load_dir(args.amfi_dir)
+    securities = securities_mod.SecurityMaster.load_dir(args.securities_dir)
+    deps = Deps(
+        store=Store(args.db),  # its own connection, so deciding never waits on the poller's
+        model=model, securities=securities, universe=universe,
+        client=HttpClient(user_agent=args.user_agent, timeout=60.0), out_dir=args.documents_dir, sizes=sizes,
+        max_lag=timedelta(seconds=args.max_lag) if args.max_lag else None, ignore_timing=args.ignore_timing,
+    )
+    config = LiveConfig(workers=args.workers, daily_budget=args.daily_budget or None)
+
+    def show(event, state):
+        print(format_result(event, state, deps.clock()), flush=True)
+
+    decider = LiveDecider(deps, config, on_result=show)
+    scope = "every company" if universe is None else f"{len(universe):,} companies in {args.universe}"
+    budget = f"up to ${args.daily_budget:g} a day" if args.daily_budget else "no daily cap"
+    lag = f"in-session news older than {args.max_lag / 60:g} min is skipped" if args.max_lag else "no stale limit"
+    print(f"Deciding live with {model.name} (prompt {_prompt_version()}), {args.workers} workers, {budget}; "
+          f"{scope}; {lag}.")
+    if args.ignore_timing:
+        print(IGNORE_TIMING_NOTE)
+    if not len(sizes):
+        print(f"No company sizes in {args.amfi_dir}: run 'py -m decision_service companysize'.")
+    warning = holidays_mod.missing_year_warning(utcnow().date())
+    if warning:
+        print(warning)
+    return decider
+
+
+IGNORE_TIMING_NOTE = ("Timing checks are off (--ignore-timing): late and stale news goes to the model too, "
+                      "but is never acted on; its action is none, saying what it would have done.")
+IGNORE_TIMING_HELP = ("decide news that is too late or stale too (to try the model outside market hours); "
+                      "such decisions are never acted on")
+
+
+def _prompt_version() -> str:
+    from .decide.prompt import PROMPT_VERSION
+
+    return PROMPT_VERSION
+
+
+def _add_live_options(p, prefix: str) -> None:
+    """Options for live deciding; prefix is 'decide-' on poll ('--decide-model') and '' on worker."""
+    from .decide.pricing import MODELS
+
+    p.add_argument(f"--{prefix}model", dest="model", choices=sorted(MODELS), default="haiku",
+                   help="haiku (default), sonnet, or fake (no API call: a dry run)")
+    p.add_argument(f"--{prefix}effort", dest="effort", choices=["low", "medium", "high", "default"], default="medium",
+                   help="how much the model thinks first (default medium)")
+    p.add_argument(f"--{prefix}workers", dest="workers", type=int, default=3, help="decisions in parallel (default 3)")
+    p.add_argument("--daily-budget", type=float, default=2.0,
+                   help="US dollars of live model calls per day; then events are skipped (default 2; 0 for no cap)")
+    p.add_argument("--max-lag", type=parse_duration, default=1800.0,
+                   help="skip in-session news decided longer than this after it could first be traded "
+                        "(default 30m; 0 for no limit)")
+    p.add_argument("--ignore-timing", action="store_true", help=IGNORE_TIMING_HELP)
+    p.add_argument("--universe", default=str(documents_mod.DEFAULT_UNIVERSE),
+                   help="file of ISINs to decide for, or 'all' (default: the Nifty 500 list)")
+    p.add_argument("--amfi-dir", default=str(companysize_mod.DEFAULT_DIR), help="folder with the imported AMFI sizes")
+    p.add_argument("--documents-dir", default=str(documents_mod.DEFAULT_OUT), help="folder for downloaded documents")
+
+
+def _live_summary(decider, since: str) -> str:
+    from .decide.live import summarize_live
+
+    return summarize_live(decider.deps.store, decider.deps.model.name, since)
+
+
+def cmd_worker(args) -> int:
+    require_db(args.db)
+    decider = _build_live(args)
+    since = to_iso(utcnow())
+    print("Waiting for new events in " + describe_target(args.db) + ". Press Ctrl+C to stop.")
+    decider.start()
+    deadline = time.monotonic() + args.duration if args.duration else None
+    next_beat = time.monotonic() + args.heartbeat if args.heartbeat else None
+    try:
+        while deadline is None or time.monotonic() < deadline:
+            time.sleep(0.2)
+            if next_beat is not None and time.monotonic() >= next_beat:
+                next_beat += args.heartbeat
+                print(f"{fmt_ist(utcnow())}  heartbeat | {decider.status_line()}", flush=True)
+    except KeyboardInterrupt:
+        print("\nStopping...")
+    unfinished = decider.stop()
+    if unfinished:
+        print(f"Still deciding events {unfinished}; they go back to the queue after 10 minutes.")
+    print()
+    print(_live_summary(decider, since))
+    decider.deps.store.close()
+    return 0
+
+
 def cmd_poll(args) -> int:
     names = [n.strip() for n in (args.sources or ",".join(DEFAULT_SOURCES)).split(",") if n.strip()]
     sources = build_sources(
@@ -138,6 +255,11 @@ def cmd_poll(args) -> int:
     unofficial = [s.name for s in sources if not s.official]
     if unofficial:
         print(UNOFFICIAL_WARNING.format(names=", ".join(unofficial)), file=sys.stderr)
+    decider = None
+    if args.decide:
+        if args.no_events:
+            raise SystemExit("--decide needs events: drop --no-events.")
+        decider = _build_live(args)
 
     store = Store(args.db)
     run_id = store.start_run(
@@ -151,6 +273,8 @@ def cmd_poll(args) -> int:
     )
 
     def on_new(source, result, filings) -> None:
+        if decider is not None:
+            decider.wake()  # events for these filings are already recorded
         if args.quiet:
             return
         for filing in filings:
@@ -184,7 +308,10 @@ def cmd_poll(args) -> int:
     poller = Poller(store, sources, run_id, on_new=on_new, tracker=tracker)
     print(f"Run {run_id}: polling {', '.join(f'{s.name} every {s.interval:g}s' for s in sources)}")
     print(f"Saving to {describe_target(args.db)}. The first poll of each source is a baseline. Press Ctrl+C to stop.")
+    since = to_iso(utcnow())
     poller.start()
+    if decider is not None:
+        decider.start()
 
     deadline = time.monotonic() + args.duration if args.duration else None
     next_beat = time.monotonic() + args.heartbeat if args.heartbeat else None
@@ -197,15 +324,24 @@ def cmd_poll(args) -> int:
                 for name, st in poller.stats.items():
                     status = st.last_error or st.last_status
                     parts.append(f"{name}: {st.polls} polls, {st.not_modified} unchanged, {st.errors} errors, {st.new_filings} new, last {status}")
-                print(f"{fmt_ist(utcnow())}  heartbeat | " + " | ".join(parts))
+                if decider is not None:
+                    parts.append(decider.status_line())
+                print(f"{fmt_ist(utcnow())}  heartbeat | " + " | ".join(parts), flush=True)
     except KeyboardInterrupt:
         print("\nStopping...")
     finally:
         poller.stop()
+        unfinished = decider.stop() if decider is not None else []
+    if unfinished:
+        print(f"Still deciding events {unfinished}; they go back to the queue after 10 minutes.")
 
     if not args.no_report:
         print()
         print(format_report(build_report(store, run_id)))
+    if decider is not None:
+        print()
+        print(_live_summary(decider, since))
+        decider.deps.store.close()
     store.close()
     return 0
 
@@ -263,6 +399,15 @@ def cmd_events(args) -> int:
     require_db(args.db)
     store = Store(args.db)
     if args.rebuild:
+        decided = store.decisions_for_runs(args.run)
+        if decided and not args.force:
+            store.close()
+            scope = f"run {args.run} onward" if args.run else "all runs"
+            raise SystemExit(f"{decided:,} decisions refer to events of {scope}. Rebuilding renumbers those events, "
+                             "so the decisions would point at the wrong ones. Pass --force to rebuild anyway and "
+                             "delete those decisions and their documents.")
+        if decided:
+            print(f"Deleted {store.delete_decisions_for_runs(args.run):,} decisions of the events being rebuilt.")
         master = securities_mod.SecurityMaster.load_dir(args.securities_dir)
         count = rebuild_events(store, master, args.run)
         scope = f"run {args.run} onward" if args.run else "all runs"
@@ -505,7 +650,10 @@ def cmd_decide(args) -> int:
           f"prompt {PROMPT_VERSION}, as of when each was first seen. Spending stops at ${args.max_cost:g}.")
     client = HttpClient(user_agent=args.user_agent, timeout=60.0)
     deps = Deps(store=store, model=model, securities=securities, universe=universe, client=client, out_dir=args.out,
-                sizes=sizes)
+                sizes=sizes, max_lag=timedelta(seconds=args.max_lag) if args.max_lag else None,
+                ignore_timing=args.ignore_timing)
+    if args.ignore_timing:
+        print(IGNORE_TIMING_NOTE)
     results: list[dict] = []
     try:
         run(deps, events, mode="replay", again=args.again, results=results, max_cost=args.max_cost)
@@ -528,10 +676,10 @@ def cmd_decisions(args) -> int:
     model = MODELS.get(args.model, args.model)
     store = Store(args.db)
     if args.summary:
-        print(summarize(store, model))
+        print(summarize(store, model, args.mode))
         store.close()
         return 0
-    rows = [r for r in store.decisions(mode="replay", model=model)
+    rows = [r for r in store.decisions(mode=args.mode, model=model)
             if r["prompt_version"] == PROMPT_VERSION or args.all_prompts]
     if args.event:
         rows = [r for r in rows if r["event_id"] in set(args.event)]
@@ -541,7 +689,7 @@ def cmd_decisions(args) -> int:
         rows = [r for r in rows if r["action"] in args.action]
     rows = rows[-args.limit:] if args.limit else rows
     if not rows:
-        print(f"No decisions to show for {model} (prompt {PROMPT_VERSION}). Run: py -m decision_service decide")
+        print(f"No {args.mode} decisions to show for {model} (prompt {PROMPT_VERSION}).")
     for row in reversed(rows):
         print(format_decision(row, store.get_event(row["event_id"])))
         print()
@@ -580,7 +728,18 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-report", action="store_true", help="skip the report at the end")
     p.add_argument("--no-events", action="store_true", help="don't group filings into events")
     p.add_argument("--securities-dir", default=str(securities_mod.DEFAULT_DIR), help="folder with security list CSVs")
+    p.add_argument("--decide", action="store_true", help="decide new events live with the LLM (see the decide-* options)")
+    _add_live_options(p, "decide-")
     p.set_defaults(func=cmd_poll)
+
+    p = sub.add_parser("worker", help="decide new events live from the database, without polling")
+    p.add_argument("--db", default=default_db(), help=DB_HELP)
+    p.add_argument("--duration", type=parse_duration, help="stop after e.g. 30m (default: until Ctrl+C)")
+    p.add_argument("--heartbeat", type=parse_duration, default=60.0, help="status line interval (0 to disable)")
+    p.add_argument("--securities-dir", default=str(securities_mod.DEFAULT_DIR), help="folder with security list CSVs")
+    p.add_argument("--user-agent", default=DEFAULT_USER_AGENT)
+    _add_live_options(p, "")
+    p.set_defaults(func=cmd_worker)
 
     p = sub.add_parser("report", help="compare sources for a recorded run")
     p.add_argument("--db", default=default_db(), help=DB_HELP)
@@ -601,6 +760,7 @@ def make_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("events", help="list events, or rebuild them from recorded filings")
     p.add_argument("--db", default=default_db(), help=DB_HELP)
     p.add_argument("--rebuild", action="store_true", help="regroup recorded filings into events")
+    p.add_argument("--force", action="store_true", help="with --rebuild: also when decisions refer to those events")
     p.add_argument("--run", type=int, help="limit to one run")
     p.add_argument("--type", help="only this event type (results, order_win, ...)")
     p.add_argument("--multi", action="store_true", help="only events seen on both exchanges")
@@ -650,6 +810,10 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--amfi-dir", default=str(companysize_mod.DEFAULT_DIR), help="folder with the imported AMFI sizes")
     p.add_argument("--out", default=str(documents_mod.DEFAULT_OUT), help="folder for downloaded documents")
     p.add_argument("--again", action="store_true", help="redo events this model and prompt already decided")
+    p.add_argument("--max-lag", type=parse_duration, default=0.0,
+                   help="skip in-session news decided longer than this after it could first be traded, as live "
+                        "decisions do (default 0: no limit)")
+    p.add_argument("--ignore-timing", action="store_true", help=IGNORE_TIMING_HELP)
     p.add_argument("--max-cost", type=float, default=1.0, help="stop once this many US dollars are spent (default 1)")
     p.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for one model answer")
     p.add_argument("--user-agent", default=DEFAULT_USER_AGENT)
@@ -673,6 +837,8 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--skipped", action="store_true", help="include events the gate or the document step skipped")
     p.add_argument("--all-prompts", action="store_true", help="include decisions made with earlier prompt versions")
     p.add_argument("--summary", action="store_true", help="counts, tokens, cost and time instead of each decision")
+    p.add_argument("--mode", choices=["replay", "live"], default="replay",
+                   help="replay (the decide command, default) or live (poll --decide and worker)")
     p.set_defaults(func=cmd_decisions)
 
     p = sub.add_parser("runs", help="list recorded runs")
@@ -688,6 +854,7 @@ def main(argv: list[str] | None = None) -> int:
         except (AttributeError, ValueError):
             pass
     load_env_file()  # STONKS_DB and friends, before the defaults are read
+    holidays_mod.load_file()  # holidays NSE has published since this code was written
     args = make_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.ERROR,
