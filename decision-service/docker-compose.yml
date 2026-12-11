@@ -1,7 +1,27 @@
-# Local PostgreSQL for the decision service.
-#   docker compose up -d      start it (keeps running across restarts of Docker Desktop)
-#   docker compose ps         check it is healthy
-#   docker compose down       stop it; the data stays in the stonks-pgdata volume
+# The decision service and its database. From this folder (Git Bash, PowerShell or WSL):
+#   docker compose up -d --build     build the image and start everything (postgres, init, poller, decider)
+#   docker compose ps                each service's state and health
+#   docker compose logs -f poller    follow the filings (decider: the decisions)
+#   docker compose stop              stop everything; the database and data\ stay
+#   docker compose up -d postgres    only the database, e.g. to run the commands on Windows instead
+# The services start again by themselves after a reboot (restart: unless-stopped).
+
+# Shared by init, poller and decider: the same image, the database address, the data folder.
+x-app: &app
+  build: .
+  image: stonks-decision-service:latest
+  volumes:
+    # Your Windows folder data\ (security lists, Nifty 500, AMFI sizes, holidays, the document
+    # cache), mounted at /app/data. Docker Desktop shares it from Windows into its WSL 2 VM.
+    - ./data:/app/data
+  # A Windows folder mounted in may not be writable by the image's non-root user.
+  user: "0:0"
+
+# Inside the compose network the database is "postgres", port 5432, not 127.0.0.1:15432.
+# This setting wins over STONKS_DB in .env, which stays for the commands run on Windows.
+x-db: &db
+  STONKS_DB: postgresql://stonks:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/stonks
+
 services:
   postgres:
     image: postgres:17
@@ -20,6 +40,56 @@ services:
       timeout: 3s
       retries: 12
     restart: unless-stopped
+
+  # Creates or upgrades the tables once, then exits, before the poller and decider start
+  # (they would otherwise both try at the same moment on a fresh database).
+  init:
+    <<: *app
+    command: ["init", "--wait", "60s"]
+    environment:
+      <<: *db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # Exactly one poller: a database lock stops a second one (another container, or a poll
+  # window on Windows) from starting.
+  poller:
+    <<: *app
+    command: ["poll", "--no-report", "--health-file", "/tmp/healthy"]
+    environment:
+      <<: *db
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 40s  # polls in flight finish; the default 10 s would cut them off
+    healthcheck:
+      test: ["CMD", "python", "-m", "decision_service", "health", "/tmp/healthy", "--max-age", "60"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Decides new events live (Claude Haiku 5.5 by default, up to $2 a day).
+  decider:
+    <<: *app
+    command: ["worker", "--health-file", "/tmp/healthy"]
+    environment:
+      <<: *db
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 45s  # decisions in progress get 30 s to finish
+    healthcheck:
+      test: ["CMD", "python", "-m", "decision_service", "health", "/tmp/healthy", "--max-age", "60"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
 volumes:
   stonks-pgdata:

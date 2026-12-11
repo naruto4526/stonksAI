@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .fileutil import atomic_write
 from .http import HttpClient
 from .models import Filing, company_key
 
@@ -167,7 +168,7 @@ def download(directory: str | Path = DEFAULT_DIR, client: HttpClient | None = No
             if rows == 0:
                 last_error = "no rows with an ISIN"
                 continue
-            (directory / filename).write_text(text, encoding="utf-8")
+            atomic_write(directory / filename, text)
             results.append((filename, rows, url))
             break
         else:

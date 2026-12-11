@@ -1,0 +1,19 @@
+# Keep secrets, data and anything the image doesn't need out of the build.
+.env
+.env.*
+data/
+tests/
+**/__pycache__/
+**/*.pyc
+*.sqlite
+*.sqlite-journal
+.git/
+.venv/
+venv/
+.idea/
+.vscode/
+README.md
+todo.md
+docker-compose.yml
+Dockerfile
+.dockerignore

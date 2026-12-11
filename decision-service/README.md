@@ -68,7 +68,7 @@ Set up once (Docker Desktop must be running):
 ```powershell
 cd D:\repos\stonksAI\decision-service
 py -m pip install "psycopg[binary]"         # the PostgreSQL driver
-docker compose up -d                        # PostgreSQL 17 on 127.0.0.1:15432 (POSTGRES_PORT in .env), data in the stonks-pgdata volume
+docker compose up -d postgres               # PostgreSQL 17 on 127.0.0.1:15432 (POSTGRES_PORT in .env), data in the stonks-pgdata volume
 docker compose ps                           # wait until it says "healthy"
 py -m decision_service migrate              # copy data\sources.sqlite into Postgres
 py -m unittest tests.test_postgres -v       # 8 tests against Postgres, each in a throwaway schema
@@ -120,6 +120,8 @@ the close. To catch everything, keep it running past midnight: started at 09:00,
 | `py -m decision_service report` | Health and lag per source, feed comparisons and the events summary for the latest run (`--run 2` for another run, `--json` for raw numbers) |
 | `py -m decision_service events` | The latest non-routine events (`--run 2`, `--live`, `--multi`, `--type results`, `--include-routine`, `--limit 0` for all) |
 | `py -m decision_service events --rebuild` | Regroup recorded filings into events (`--run 3` for run 3 onward) |
+| `py -m decision_service init` | Create or upgrade the database tables (the `init` container runs it) |
+| `py -m decision_service health FILE` | Exit 0 if `poll`/`worker --health-file FILE` touched it recently (the containers' health check) |
 | `py -m decision_service dbcheck` | Is the database reachable, how many rows each table has, and how long a round trip takes |
 | `py -m decision_service migrate` | Copy `data\sources.sqlite` into PostgreSQL (`--replace` empties the target first) |
 | `py -m decision_service documents` | Test downloading and reading the attachments of recorded events (see Document test) |
@@ -553,6 +555,94 @@ So nothing decided out of hours can look like a trade signal. From 15:30, new fi
 the next session and are decided normally, without the flag; the flag matters for filings made
 between 15:00 and 15:30, and for anything from earlier in the day.
 
+## Running in Docker
+
+Two containers from one image run the service: `poller` (the `poll` command) and `decider`
+(the `worker` command), beside `postgres`, after a one-off `init`. They share nothing but the
+database and your `data` folder. From `decision-service`:
+
+```bash
+docker compose up -d --build      # build the image; start postgres, then init, then poller and decider
+docker compose ps                 # poller and decider "Up ... (healthy)"; init "Exited (0)"
+docker compose logs -f poller     # the filings, as the poll window showed them
+docker compose logs -f decider    # the decisions, as the worker window showed them
+docker compose exec decider python -m decision_service decisions --mode live
+docker compose stop               # stop everything; the database and data\ stay
+docker compose up -d postgres     # only the database, to run the commands on Windows instead
+```
+
+The image is Python 3.13 with the packages from `requirements.txt`. Rebuild it after changing
+the code: `docker compose up -d --build`. `.env` and `data\` never go into the image.
+
+**The services**
+
+- **`init`** runs `init`: it creates or upgrades the tables, then exits. It runs first, so the
+  poller and the decider don't both try at once on a fresh database. It waits up to 60 seconds
+  for the database to answer.
+- **`poller`** runs `poll --no-report`. There must only ever be one: two would record every
+  filing twice. At start it takes a lock in the database, so a second poller, whether another
+  container or `poll` in a window on Windows, stops at once with "Another poller is already
+  running".
+- **`decider`** runs `worker`: Claude Haiku 5.5, up to $2 a day, as described under Live
+  decisions. Only this container is given `ANTHROPIC_API_KEY`.
+- Inside the compose network the database is `postgres:5432`; compose sets `STONKS_DB` to that,
+  which wins over the `127.0.0.1:15432` address in `.env` (that one stays for the commands run on
+  Windows).
+
+**How your data folder gets into the containers**
+
+`docker-compose.yml` mounts `.\data`, the folder beside it, at `/app/data` in each container
+(a bind mount). Docker Desktop runs the Docker engine in its own WSL 2 virtual machine; for a
+Windows folder, it shares the folder from Windows into that VM and from there into the
+container. The containers read and write the very files you see in Explorer, and there is
+nothing to set up with the WSL 2 backend.
+
+- Reading and writing through this share is slower than a Linux disk. That doesn't matter here:
+  the lists are read once at start, and the decider writes one PDF (about 1 MB) per decision.
+- A non-root user inside a container may not be able to write to a mounted Windows folder, so
+  compose runs these containers as root. The image's own default user is non-root, which is
+  what Kubernetes will use later, with a proper volume.
+
+**Several processes, one folder**
+
+The containers, and any command you run on Windows, can use the folder at the same time:
+
+- **Every file the code writes** (documents, security lists, the AMFI list, document-test
+  reports) is first written to a hidden temporary file beside it, then renamed into place in
+  one step. Another process reading it sees the old file or the new one, never half of one. A
+  crash leaves at most a hidden `.<name>.<random>.tmp` file, safe to delete.
+- **The lists are read once, at start:** security lists, the Nifty 500, the AMFI sizes and
+  holidays. After refreshing them on Windows (`securities --download`, `companysize`, a new
+  holidays file), restart the containers to use them: `docker compose restart poller decider`.
+- **Two deciders never decide the same event** (the claim in the database). If two processes
+  download the same document, they write the same bytes and the last rename wins.
+- **Coordination happens in the database**, never through files: claims, the single-poller
+  lock, the queue.
+
+**Stopping, crashes and health**
+
+- `docker compose stop` sends SIGTERM, which the code treats like Ctrl+C. The poller finishes
+  the polls in flight (40-second grace period). The decider waits up to 30 seconds for decisions
+  in progress (45-second grace period); any still unfinished go back to the queue after 10
+  minutes (`todo.md`, item C).
+- If the database connection is lost (PostgreSQL restarted, say), a process exits with code 3,
+  and Docker starts it again with a fresh connection. With `restart: unless-stopped`, Docker
+  restarts them after a crash or a reboot, until you stop them.
+- Each process touches `/tmp/healthy` every 15 seconds while it works: the poller while a feed
+  has answered in the last 3 minutes, the decider while its sweep has worked in the last minute.
+  The health check runs `health /tmp/healthy`, and `docker compose ps` shows "healthy" or
+  "unhealthy". Compose only reports "unhealthy"; it doesn't restart the container. Kubernetes will.
+
+**Commands on Windows while the containers run**
+
+PostgreSQL is still published at `127.0.0.1:15432`, so `decisions`, `events`, `report`, `decide`
+and the rest work on Windows as before. Don't start `poll` on Windows (the lock stops it
+anyway); a `worker` on Windows beside the `decider` container is fine, as claims keep them apart.
+
+In Git Bash, an argument that starts with `/` is rewritten into a Windows path, so
+`docker compose exec decider ls /app/data` fails. Write `//app/data`, or put
+`MSYS_NO_PATHCONV=1` in front. The commands above have no such arguments.
+
 ## Reading the report
 
 - For each exchange, prefer the official source with no missed filings and an acceptable
@@ -627,14 +717,18 @@ decision_service/
   http.py        gzip, conditional GET, timing
   poller.py      one thread per source, baseline + de-duplication, back-off, event grouping
   store.py       PostgreSQL, or SQLite for tests; the SQL is written once for both
+  fileutil.py    atomic writes, for the data folder several processes share
   report.py      the comparison
   cli.py         python -m decision_service ...
 tests/           py -m unittest discover -s tests -t .
+Dockerfile       the image for the poller and the decider (Python 3.13)
+requirements.txt the packages the image installs
+docker-compose.yml  postgres, init, poller, decider; data\ mounted into the containers
 ```
 
 ## Next steps
 
-1. A day of live decisions on Haiku; read them by eye and adjust the prompt.
+1. A market day with the poller and decider in Docker; read the decisions by eye and adjust the prompt.
 2. The Java Spring Boot trading service with Kite Connect: prices, then paper orders from the
    live decisions.
 3. Check decisions against price moves, and set the confidence threshold from the results.

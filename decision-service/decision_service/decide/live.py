@@ -70,6 +70,7 @@ class LiveDecider:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        self.last_sweep_ok: float | None = None  # time.monotonic() of the last sweep that worked
 
     # Spending ------------------------------------------------------------------
     def spent_today(self) -> float:
@@ -111,7 +112,12 @@ class LiveDecider:
                 self._queued.add(event_id)
             self._queue.put(((0 if in_session else 1, event["news_time"] or "", event_id), event_id))
             queued += 1
+        self.last_sweep_ok = time.monotonic()
         return queued
+
+    def healthy(self, within: float = 60.0) -> bool:
+        """Has a sweep worked in the last `within` seconds (one runs every few seconds)?"""
+        return self.last_sweep_ok is not None and time.monotonic() - self.last_sweep_ok < within
 
     # Deciding ------------------------------------------------------------------
     def decide_one(self, event_id: int) -> dict | None:

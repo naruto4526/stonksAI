@@ -8,7 +8,9 @@ skipped with ON CONFLICT DO NOTHING, and ids come from an identity column.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -169,6 +171,7 @@ EVENT_COLUMNS = (
 )
 
 
+log = logging.getLogger(__name__)
 TABLES = ("runs", "polls", "sightings", "events", "documents", "decisions")  # an order that keeps references valid
 DOCUMENT_COLUMNS = ("event_id", "exchange", "source", "url", "kind", "bytes", "sha256", "pages", "chars",
                     "scanned", "text", "fetched_at", "fetch_ms", "extract_ms")
@@ -247,30 +250,65 @@ class Store:
             self._run("CREATE INDEX IF NOT EXISTS sightings_event ON sightings(event_id)")
 
     # Plumbing: the only place that knows which database this is ---------------------
+    # A lost connection (PostgreSQL restarted, network cut) is never repaired here: every later
+    # statement fails. `lost` turns True, and the long-running commands then exit, so that
+    # Docker or Kubernetes starts a fresh process with a fresh connection.
+    lost = False
+
+    def _note_failure(self) -> None:
+        if self.dialect != "postgres" or self.lost:
+            return
+        if getattr(self._conn, "broken", False) or getattr(self._conn, "closed", False):
+            self.lost = True
+            log.error("lost the database connection to %s", describe_target(self.target))
+
     @contextmanager
     def _tx(self):
         """One transaction, committed at the end or rolled back on error. Callers hold self._lock."""
-        if self.dialect == "postgres":
-            with self._conn.transaction():
-                yield
-        else:
-            with self._conn:
-                yield
+        try:
+            if self.dialect == "postgres":
+                with self._conn.transaction():
+                    yield
+            else:
+                with self._conn:
+                    yield
+        except Exception:
+            self._note_failure()
+            raise
 
     def _run(self, sql: str, params: Iterable = ()):
-        if self.dialect == "postgres":
-            params = tuple(params)
-            return self._conn.execute(sql.replace("?", "%s"), params if params else None)
-        return self._conn.execute(sql, tuple(params))
+        try:
+            if self.dialect == "postgres":
+                params = tuple(params)
+                return self._conn.execute(sql.replace("?", "%s"), params if params else None)
+            return self._conn.execute(sql, tuple(params))
+        except Exception:
+            self._note_failure()
+            raise
 
     def _run_many(self, sql: str, rows: list[tuple]) -> None:
         if not rows:
             return
-        if self.dialect == "postgres":
-            with self._conn.cursor() as cursor:
-                cursor.executemany(sql.replace("?", "%s"), rows)
-        else:
-            self._conn.executemany(sql, rows)
+        try:
+            if self.dialect == "postgres":
+                with self._conn.cursor() as cursor:
+                    cursor.executemany(sql.replace("?", "%s"), rows)
+            else:
+                self._conn.executemany(sql, rows)
+        except Exception:
+            self._note_failure()
+            raise
+
+    def hold_lock(self, name: str) -> bool:
+        """Take a lock called `name` for as long as this connection lives; False if another
+        connection holds it. PostgreSQL advisory lock, released when the process ends, even by a
+        crash. SQLite has no such lock: always True."""
+        if self.dialect != "postgres":
+            return True
+        key = int.from_bytes(hashlib.sha256(f"stonks:{name}".encode()).digest()[:8], "big", signed=True)
+        with self._lock:
+            row = self._run("SELECT pg_try_advisory_lock(?) AS ok", (key,)).fetchone()
+        return bool(row["ok"])
 
     def _insert_id(self, sql: str, params: Iterable) -> int:
         if self.dialect == "postgres":

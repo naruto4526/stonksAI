@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import signal
 import sys
 import time
 from datetime import timedelta
@@ -21,6 +22,7 @@ from . import __version__
 from . import companysize as companysize_mod
 from . import documents as documents_mod
 from . import holidays as holidays_mod
+from .fileutil import atomic_write
 from . import securities as securities_mod
 from .events import EventTracker, rebuild_events
 from .http import DEFAULT_USER_AGENT, HttpClient
@@ -218,23 +220,97 @@ def _live_summary(decider, since: str) -> str:
     return summarize_live(decider.deps.store, decider.deps.model.name, since)
 
 
+EXIT_DB_LOST = 3  # the long-running commands exit with this when the database connection is gone
+DB_LOST = ("Lost the database connection; exiting, so Docker (restart policy) or you can start a fresh "
+           "process once the database is back.")
+HEALTH_EVERY = 15.0  # seconds between touches of the --health-file
+
+
+def _supervise(stores, duration, heartbeat_every, heartbeat_line, health_file=None, healthy=lambda: True) -> str:
+    """Wait while the threads work: until `duration` seconds pass ("done"), Ctrl+C or SIGTERM
+    ("stopped"), or a database connection is lost ("lost"). Meanwhile prints the heartbeat line
+    and, while healthy() says so, touches health_file for the container's health check."""
+    deadline = time.monotonic() + duration if duration else None
+    next_beat = time.monotonic() + heartbeat_every if heartbeat_every else None
+    next_health = 0.0
+    try:
+        while deadline is None or time.monotonic() < deadline:
+            time.sleep(0.2)
+            if any(getattr(store, "lost", False) for store in stores):
+                return "lost"
+            now = time.monotonic()
+            if health_file and now >= next_health:
+                next_health = now + HEALTH_EVERY
+                if healthy():
+                    Path(health_file).touch()
+            if next_beat is not None and now >= next_beat:
+                next_beat += heartbeat_every
+                print(f"{fmt_ist(utcnow())}  heartbeat | {heartbeat_line()}", flush=True)
+    except KeyboardInterrupt:
+        print("\nStopping...", flush=True)
+        return "stopped"
+    return "done"
+
+
+def _stop_on_sigterm() -> None:
+    """Docker and Kubernetes stop a container with SIGTERM: stop the same way as on Ctrl+C."""
+    def handler(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # once is enough: let the shutdown finish
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, handler)
+    except (AttributeError, ValueError, OSError):  # no SIGTERM here, or not the main thread
+        pass
+
+
+def cmd_health(args) -> int:
+    """Exit 0 if the health file was touched in the last --max-age seconds (the container's health check)."""
+    path = Path(args.file)
+    if not path.exists():
+        print(f"unhealthy: {path} doesn't exist (yet)")
+        return 1
+    age = time.time() - path.stat().st_mtime
+    if age > args.max_age:
+        print(f"unhealthy: last sign of life {age:.0f} s ago (limit {args.max_age:g} s)")
+        return 1
+    print(f"healthy: last sign of life {age:.0f} s ago")
+    return 0
+
+
+def cmd_init(args) -> int:
+    """Create or upgrade the database's tables, once, before the services start."""
+    deadline = time.monotonic() + args.wait
+    while True:
+        try:
+            store = Store(args.db)
+            break
+        except RuntimeError:  # e.g. the PostgreSQL driver isn't installed: waiting won't help
+            raise
+        except Exception as exc:
+            if time.monotonic() >= deadline:
+                raise SystemExit(f"Can't reach the database at {describe_target(args.db)}: {exc}")
+            first_line = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
+            print(f"Waiting for the database at {describe_target(args.db)}: {first_line}", flush=True)
+            time.sleep(2.0)
+    counts = ", ".join(f"{table} {store.count(table):,}" for table in TABLES)
+    print(f"Database ready at {describe_target(args.db)}: {counts}")
+    store.close()
+    return 0
+
+
 def cmd_worker(args) -> int:
     require_db(args.db)
     decider = _build_live(args)
     since = to_iso(utcnow())
-    print("Waiting for new events in " + describe_target(args.db) + ". Press Ctrl+C to stop.")
+    print("Waiting for new events in " + describe_target(args.db) + ". Press Ctrl+C to stop.", flush=True)
     decider.start()
-    deadline = time.monotonic() + args.duration if args.duration else None
-    next_beat = time.monotonic() + args.heartbeat if args.heartbeat else None
-    try:
-        while deadline is None or time.monotonic() < deadline:
-            time.sleep(0.2)
-            if next_beat is not None and time.monotonic() >= next_beat:
-                next_beat += args.heartbeat
-                print(f"{fmt_ist(utcnow())}  heartbeat | {decider.status_line()}", flush=True)
-    except KeyboardInterrupt:
-        print("\nStopping...")
+    outcome = _supervise([decider.deps.store], args.duration, args.heartbeat, decider.status_line,
+                         args.health_file, decider.healthy)
     unfinished = decider.stop()
+    if outcome == "lost":
+        print(DB_LOST, flush=True)
+        return EXIT_DB_LOST
     if unfinished:
         print(f"Still deciding events {unfinished}; they go back to the queue after 10 minutes.")
     print()
@@ -262,6 +338,10 @@ def cmd_poll(args) -> int:
         decider = _build_live(args)
 
     store = Store(args.db)
+    if not store.hold_lock("poller"):
+        store.close()
+        raise SystemExit("Another poller is already running against this database, so this one stops: two would "
+                         "record every filing twice. Stop the other one first (a poll window, or the poller container).")
     run_id = store.start_run(
         names,
         settings={
@@ -313,25 +393,27 @@ def cmd_poll(args) -> int:
     if decider is not None:
         decider.start()
 
-    deadline = time.monotonic() + args.duration if args.duration else None
-    next_beat = time.monotonic() + args.heartbeat if args.heartbeat else None
+    def heartbeat_line() -> str:
+        parts = []
+        for name, st in poller.stats.items():
+            status = st.last_error or st.last_status
+            parts.append(f"{name}: {st.polls} polls, {st.not_modified} unchanged, {st.errors} errors, {st.new_filings} new, last {status}")
+        if decider is not None:
+            parts.append(decider.status_line())
+        return " | ".join(parts)
+
+    def healthy() -> bool:
+        return poller.healthy() and (decider is None or decider.healthy())
+
+    stores = [store] + ([decider.deps.store] if decider is not None else [])
     try:
-        while deadline is None or time.monotonic() < deadline:
-            time.sleep(0.2)
-            if next_beat is not None and time.monotonic() >= next_beat:
-                next_beat += args.heartbeat
-                parts = []
-                for name, st in poller.stats.items():
-                    status = st.last_error or st.last_status
-                    parts.append(f"{name}: {st.polls} polls, {st.not_modified} unchanged, {st.errors} errors, {st.new_filings} new, last {status}")
-                if decider is not None:
-                    parts.append(decider.status_line())
-                print(f"{fmt_ist(utcnow())}  heartbeat | " + " | ".join(parts), flush=True)
-    except KeyboardInterrupt:
-        print("\nStopping...")
+        outcome = _supervise(stores, args.duration, args.heartbeat, heartbeat_line, args.health_file, healthy)
     finally:
         poller.stop()
         unfinished = decider.stop() if decider is not None else []
+    if outcome == "lost":
+        print(DB_LOST, flush=True)
+        return EXIT_DB_LOST
     if unfinished:
         print(f"Still deciding events {unfinished}; they go back to the queue after 10 minutes.")
 
@@ -379,8 +461,7 @@ def cmd_securities(args) -> int:
         rows = securities_mod.SecurityMaster().load_file(source)
         if rows == 0:
             raise SystemExit(f"{source}: no rows with an ISIN column; not imported")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(source.read_bytes())
+        atomic_write(target, source.read_bytes())
         print(f"{source.name}: {rows:,} securities imported")
     master = securities_mod.SecurityMaster.load_dir(args.dir)
     if not master.files:
@@ -729,11 +810,13 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-events", action="store_true", help="don't group filings into events")
     p.add_argument("--securities-dir", default=str(securities_mod.DEFAULT_DIR), help="folder with security list CSVs")
     p.add_argument("--decide", action="store_true", help="decide new events live with the LLM (see the decide-* options)")
+    p.add_argument("--health-file", help="touch this file every 15 s while polling works (for a container health check)")
     _add_live_options(p, "decide-")
     p.set_defaults(func=cmd_poll)
 
     p = sub.add_parser("worker", help="decide new events live from the database, without polling")
     p.add_argument("--db", default=default_db(), help=DB_HELP)
+    p.add_argument("--health-file", help="touch this file every 15 s while deciding works (for a container health check)")
     p.add_argument("--duration", type=parse_duration, help="stop after e.g. 30m (default: until Ctrl+C)")
     p.add_argument("--heartbeat", type=parse_duration, default=60.0, help="status line interval (0 to disable)")
     p.add_argument("--securities-dir", default=str(securities_mod.DEFAULT_DIR), help="folder with security list CSVs")
@@ -841,6 +924,17 @@ def make_parser() -> argparse.ArgumentParser:
                    help="replay (the decide command, default) or live (poll --decide and worker)")
     p.set_defaults(func=cmd_decisions)
 
+    p = sub.add_parser("init", help="create or upgrade the database tables (run once before the services start)")
+    p.add_argument("--db", default=default_db(), help=DB_HELP)
+    p.add_argument("--wait", type=parse_duration, default=60.0,
+                   help="keep trying to reach the database this long (default 60s)")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("health", help="exit 0 if a --health-file is fresh (a container health check)")
+    p.add_argument("file", help="the file poll or worker touches")
+    p.add_argument("--max-age", type=float, default=60.0, help="seconds since the last touch to still count (default 60)")
+    p.set_defaults(func=cmd_health)
+
     p = sub.add_parser("runs", help="list recorded runs")
     p.add_argument("--db", default=default_db(), help=DB_HELP)
     p.set_defaults(func=cmd_runs)
@@ -860,4 +954,9 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO if args.verbose else logging.ERROR,
         format="%(asctime)s %(levelname)s %(threadName)s %(message)s",
     )
-    return args.func(args)
+    _stop_on_sigterm()
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:  # Ctrl+C or SIGTERM before a command's own loop began
+        print("\nStopped.", flush=True)
+        return 130

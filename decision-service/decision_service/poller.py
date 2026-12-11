@@ -27,6 +27,7 @@ class SourceStats:
     new_filings: int = 0
     last_status: int | None = None
     last_error: str | None = None
+    last_ok: float | None = None  # time.monotonic() of the last poll that answered and was stored
 
 
 class Poller:
@@ -90,7 +91,14 @@ class Poller:
             stats.new_filings += len(new)
             if new and self.on_new:
                 self.on_new(source, result, new)
+        if not result.error:
+            stats.last_ok = time.monotonic()
         return result, new
+
+    def healthy(self, within: float = 180.0) -> bool:
+        """Did any source answer, and get stored, in the last `within` seconds?"""
+        now = time.monotonic()
+        return any(st.last_ok is not None and now - st.last_ok < within for st in self.stats.values())
 
     def _track(self, filings: list[Filing], detected_at, backlog: bool) -> None:
         """Attach each new filing to an event (oldest first), then record the links."""

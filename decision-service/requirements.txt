@@ -1,0 +1,7 @@
+# Packages for the container image: the same as pyproject.toml's postgres and decide extras.
+# Lower bounds only for now; pinning exact versions (a lock file) is in todo.md.
+psycopg[binary]>=3.1
+langgraph>=1.0
+pydantic>=2.7
+anthropic>=0.70
+pypdf[crypto]>=4

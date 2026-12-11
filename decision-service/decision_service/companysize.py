@@ -13,10 +13,13 @@ newest CSV there. Lists come out in January (for July-December) and July (for Ja
 from __future__ import annotations
 
 import csv
+import io
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+
+from .fileutil import atomic_write
 
 DEFAULT_DIR = Path("data") / "amfi"
 URL_TEMPLATE = "https://portal.amfiindia.com/spages/AverageMarketCapitalization{day}{month}{year}.pdf"
@@ -102,11 +105,11 @@ def import_pdf(pdf: str | Path, out_dir: str | Path = DEFAULT_DIR, as_of: date |
     if not rows:
         raise ValueError(f"No rows found in {pdf}: is it AMFI's average market capitalisation list?")
     out = Path(out_dir) / f"market_cap_{as_of:%Y-%m-%d}.csv"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=COLUMNS)
-        writer.writeheader()
-        writer.writerows(rows)
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=COLUMNS)
+    writer.writeheader()
+    writer.writerows(rows)
+    atomic_write(out, buffer.getvalue())
     return out, rows
 
 
@@ -129,10 +132,7 @@ def download(as_of: date, client, out_dir: str | Path = DEFAULT_DIR) -> Path:
     if not result.ok or not result.body.startswith(b"%PDF"):
         raise RuntimeError(f"Couldn't download {url} (HTTP {result.status}). AMFI may not have published it yet; "
                            "download it in a browser and pass --pdf.")
-    path = Path(out_dir) / url.rsplit("/", 1)[1]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(result.body)
-    return path
+    return atomic_write(Path(out_dir) / url.rsplit("/", 1)[1], result.body)
 
 
 def missing_ranks(rows: list[dict]) -> list[int]:

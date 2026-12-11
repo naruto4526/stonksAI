@@ -23,6 +23,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .fileutil import atomic_write
 from .http import HttpClient
 from .models import attachment_key
 from .report import percentile
@@ -249,8 +250,7 @@ def fetch_cached(client: HttpClient, url: str, exchange: str, key: str, out_dir:
     if ok and kind in ("html", "empty", "other"):
         ok, error = False, f"not a document ({kind})"
     if ok:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(body)
+        atomic_write(path, body)  # the cache is shared: never let a reader see half a file
     elif not error:
         error = f"HTTP {fetched.get('status')}"
     return {"body": body if ok else b"", "kind": kind, "cached": False, "status": fetched.get("status"),
@@ -357,8 +357,7 @@ def run_test(client: HttpClient, attachments: list[Attachment], out_dir: str | P
         if record["ok"]:
             record["sha256"] = hashlib.sha256(body).hexdigest()
             if not record["cached"]:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(body)
+                atomic_write(path, body)
             if record["kind"] == "pdf":
                 record["pdf"] = inspect_pdf(body)
             elif record["kind"] in ("xbrl", "xml"):
@@ -510,8 +509,5 @@ def format_summary(s: dict) -> str:
 
 
 def save_report(records: list[dict], summary: dict, out_dir: str | Path) -> Path:
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"document-test-{utcnow().strftime('%Y%m%dT%H%M%SZ')}.json"
-    path.write_text(json.dumps({"summary": summary, "records": records}, indent=1, default=str), encoding="utf-8")
-    return path
+    path = Path(out_dir) / f"document-test-{utcnow().strftime('%Y%m%dT%H%M%SZ')}.json"
+    return atomic_write(path, json.dumps({"summary": summary, "records": records}, indent=1, default=str))
