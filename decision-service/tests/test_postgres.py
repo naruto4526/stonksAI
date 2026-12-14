@@ -21,13 +21,14 @@ from decision_service.cli import load_env_file, main
 from decision_service.events import EventTracker, rebuild_events
 from decision_service.report import build_report
 from decision_service.sources import SOURCES
-from decision_service.store import Store, copy_database, describe_target, is_postgres_url
+from decision_service.store import SIGNAL_CHANNEL, Store, copy_database, describe_target, is_postgres_url
 from decision_service.timeutil import utcnow
 
 from .helpers import fixture
 from .test_events import master
 
-load_env_file(Path(__file__).resolve().parents[1] / ".env")
+for _env in (Path(__file__).resolve().parents[1] / ".env", Path(__file__).resolve().parents[2] / ".env"):
+    load_env_file(_env)  # decision-service/.env, then the repository root's
 URL = os.environ.get("STONKS_TEST_DB") or os.environ.get("STONKS_DB") or ""
 
 try:
@@ -157,7 +158,7 @@ class PostgresStoreTests(unittest.TestCase):
 
     def run_fixture_tests(self, cls, minimum: int):
         """Each test of a FlowFixture class, on its own fresh PostgreSQL schema."""
-        names = [n for n in dir(cls) if n.startswith("test_") and "command" not in n]
+        names = [n for n in dir(cls) if n.startswith("test_") and "command" not in n and "sqlite" not in n]
         self.assertGreaterEqual(len(names), minimum)
         for name in names:
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
@@ -172,6 +173,36 @@ class PostgresStoreTests(unittest.TestCase):
                 finally:
                     store.close()
                     self.admin.execute(f"DROP SCHEMA {schema} CASCADE")
+
+    def test_signals_on_postgres(self):
+        """The signals tests from test_signals."""
+        from .test_signals import SignalStoreTests
+
+        self.run_fixture_tests(SignalStoreTests, 5)
+
+    def test_reference_tables_on_postgres(self):
+        """The universe and holidays tests from test_reference."""
+        from .test_reference import ReferenceStoreTests
+
+        self.run_fixture_tests(ReferenceStoreTests, 3)
+
+    def test_signal_notify_arrives_after_the_commit(self):
+        """The trading service is woken by NOTIFY stonks_signals, carrying the decision id."""
+        from .test_signals import decision_fields
+
+        listener = psycopg.connect(self.url, autocommit=True, connect_timeout=10)
+        try:
+            if not hasattr(listener, "notifies"):
+                self.skipTest("this psycopg can't LISTEN")
+            listener.execute(f"LISTEN {SIGNAL_CHANNEL}")
+            event_id = self.store.create_event(company_id="INE-AXIS", nse_symbol="AXISBANK", event_type="results",
+                                               session_date="2026-12-10", news_time="2026-12-10T03:58:00+00:00")
+            self.store.save_decision(**decision_fields(event_id, mode="replay"))  # no signal, no NOTIFY
+            decision_id = self.store.save_decision(**decision_fields(event_id))
+            received = list(listener.notifies(timeout=5, stop_after=1))
+            self.assertEqual([(n.channel, n.payload) for n in received], [(SIGNAL_CHANNEL, str(decision_id))])
+        finally:
+            listener.close()
 
     @unittest.skipUnless(all(importlib.util.find_spec(m) for m in ("langgraph", "pydantic", "pypdf")),
                          "needs langgraph, pydantic and pypdf")

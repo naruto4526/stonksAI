@@ -59,6 +59,11 @@ def clear_extra() -> None:
     _extra.clear()
 
 
+def all_holidays() -> dict[date, str]:
+    """Every holiday known: the built-in list plus the file's dates, by date."""
+    return dict(sorted({**NSE_HOLIDAYS, **_extra}.items()))
+
+
 def holiday(day: date) -> str | None:
     """The holiday's name if the market is shut that weekday."""
     return NSE_HOLIDAYS.get(day) or _extra.get(day)

@@ -1,0 +1,140 @@
+# stonksAI: every service and the database. From this folder (D:\repos\stonksAI), in Git Bash,
+# PowerShell or WSL:
+#   docker compose up -d --build     build the images and start everything
+#   docker compose ps                each service's state and health
+#   docker compose logs -f poller    follow the filings (decider: the decisions; trader: the signals)
+#   docker compose stop              stop everything; the database and decision-service\data stay
+#   docker compose up -d postgres    only the database, e.g. to run the commands on Windows instead
+# The services start again by themselves after a reboot (restart: unless-stopped).
+# .env, beside this file, holds the passwords and keys (copy .env.example; never commit it).
+name: stonksai
+
+# Shared by init, poller and decider: the same image, the database address, the data folder.
+x-app: &app
+  build: ./decision-service
+  image: stonks-decision-service:latest
+  volumes:
+    # Your Windows folder decision-service\data (security lists, Nifty 500, AMFI sizes,
+    # holidays, the document cache), mounted at /app/data. Docker Desktop shares it from
+    # Windows into its WSL 2 VM.
+    - ./decision-service/data:/app/data
+  # A Windows folder mounted in may not be writable by the image's non-root user.
+  user: "0:0"
+
+# Inside the compose network the database is "postgres", port 5432, not 127.0.0.1:15432.
+# This setting wins over STONKS_DB in .env, which stays for the commands run on Windows.
+x-db: &db
+  STONKS_DB: postgresql://stonks:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/stonks
+
+services:
+  postgres:
+    image: postgres:17
+    container_name: stonks-postgres
+    environment:
+      POSTGRES_DB: stonks
+      POSTGRES_USER: stonks
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"  # reachable from this PC only
+    volumes:
+      - stonks-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stonks -d stonks"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  # Creates or upgrades the decision service's tables once, then exits, before the poller and
+  # decider start (they would otherwise both try at the same moment on a fresh database).
+  init:
+    <<: *app
+    command: ["init", "--wait", "60s"]
+    environment:
+      <<: *db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # Exactly one poller: a database lock stops a second one (another container, or a poll
+  # window on Windows) from starting.
+  poller:
+    <<: *app
+    command: ["poll", "--no-report", "--health-file", "/tmp/healthy"]
+    environment:
+      <<: *db
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 40s  # polls in flight finish; the default 10 s would cut them off
+    healthcheck:
+      test: ["CMD", "python", "-m", "decision_service", "health", "/tmp/healthy", "--max-age", "60"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Decides new events live (Claude Haiku 5.5 by default, up to $2 a day). A live buy or sell
+  # also goes into the signals table, for the trader.
+  # --min-confidence 35: for paper trading, calls from 35% confidence buy or sell (the code's
+  # default is 70), so the results show which threshold to use for real money. Set 12 Dec 2026.
+  decider:
+    <<: *app
+    command: ["worker", "--health-file", "/tmp/healthy", "--min-confidence", "35"]
+    environment:
+      <<: *db
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 45s  # decisions in progress get 30 s to finish
+    healthcheck:
+      test: ["CMD", "python", "-m", "decision_service", "health", "/tmp/healthy", "--max-age", "60"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # The trading service (Java, Spring Boot): reads the signals, records what it would do with
+  # each, and snapshots the market for it from Kite's live prices. Log in each trading day after
+  # 07:35 at http://127.0.0.1:8080/kite/login. Its own tables live in the schema "trading", made
+  # by Flyway at start. It needs the signals, universe and holidays tables, which init writes.
+  # Exactly one: a database lock stops a second.
+  trader:
+    build: ./trading-service
+    image: stonks-trading-service:latest
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/stonks
+      SPRING_DATASOURCE_USERNAME: stonks
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      # The Kite Connect app's key and secret, from .env; without them, no login and no prices.
+      KITE_API_KEY: ${KITE_API_KEY:-}
+      KITE_API_SECRET: ${KITE_API_SECRET:-}
+    ports:
+      - "127.0.0.1:${TRADER_PORT:-8080}:8080"  # the Kite login, status and health pages; this PC only
+    depends_on:
+      postgres:
+        condition: service_healthy
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/actuator/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+volumes:
+  # The database. The name is fixed because the volume was made when this file lived in
+  # decision-service\, whose project name gave it this name; without it, compose would start
+  # an empty database under a new name. External: compose uses it but never creates or deletes
+  # it, so even `docker compose down -v` leaves the data alone. On a new computer, create it
+  # once first: docker volume create decision-service_stonks-pgdata
+  stonks-pgdata:
+    name: decision-service_stonks-pgdata
+    external: true

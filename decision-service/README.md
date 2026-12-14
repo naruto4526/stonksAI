@@ -63,19 +63,22 @@ and `tests/test_postgres.py` also runs against Postgres when it is up. If Postgr
 within 5 seconds, those tests are skipped and `-v` shows why. Run the tests from the
 `decision-service` folder.
 
-Set up once (Docker Desktop must be running):
+Set up once (Docker Desktop must be running). `docker-compose.yml` and `.env` are at the
+repository root, beside `decision-service` and `trading-service`:
 
 ```powershell
-cd D:\repos\stonksAI\decision-service
-py -m pip install "psycopg[binary]"         # the PostgreSQL driver
-docker compose up -d postgres               # PostgreSQL 17 on 127.0.0.1:15432 (POSTGRES_PORT in .env), data in the stonks-pgdata volume
+cd D:\repos\stonksAI
+docker compose up -d postgres               # PostgreSQL 17 on 127.0.0.1:15432 (POSTGRES_PORT in .env), data in the decision-service_stonks-pgdata volume
 docker compose ps                           # wait until it says "healthy"
+cd decision-service
+py -m pip install "psycopg[binary]"         # the PostgreSQL driver
 py -m decision_service migrate              # copy data\sources.sqlite into Postgres
-py -m unittest tests.test_postgres -v       # 8 tests against Postgres, each in a throwaway schema
+py -m unittest tests.test_postgres -v       # tests against Postgres, each in a throwaway schema
 ```
 
 `.env` holds the database password, generated on this PC; git ignores it, and `.env.example`
-shows the format. Postgres listens on this PC only (127.0.0.1) and restarts with Docker
+shows the format. Both are at the repository root: Docker reads `.env` there, and the commands
+run from `decision-service` look for `.env` in their own folder first, then one folder up. Postgres listens on this PC only (127.0.0.1) and restarts with Docker
 Desktop. It uses port 15432 because Windows often reserves 5432 for Hyper-V and WSL
 (`netsh interface ipv4 show excludedportrange protocol=tcp` lists the reserved ranges).
 `STONKS_DB` uses 127.0.0.1 rather than localhost: on Windows, localhost tries IPv6 `::1` first,
@@ -83,11 +86,13 @@ which Docker doesn't listen on, so every connection waited 10 seconds or more
 (`py -m decision_service dbcheck` shows connection and query times). The SQLite file is left as it was, as a backup; `--db data\sources.sqlite` points any
 command back at it.
 
+From the repository root:
+
 ```powershell
 docker compose exec postgres psql -U stonks -d stonks                    # an SQL prompt
 docker compose exec postgres pg_dump -U stonks -Fc stonks -f /tmp/stonks.dump
-docker compose cp postgres:/tmp/stonks.dump data\stonks.dump               # a backup on this PC
-docker compose down                                                       # stop; the data stays
+docker compose cp postgres:/tmp/stonks.dump decision-service\data\stonks.dump   # a backup on this PC
+docker compose down                                                       # stop; the data stays (never add -v: it deletes the database)
 ```
 
 ## Run a comparison
@@ -120,7 +125,7 @@ the close. To catch everything, keep it running past midnight: started at 09:00,
 | `py -m decision_service report` | Health and lag per source, feed comparisons and the events summary for the latest run (`--run 2` for another run, `--json` for raw numbers) |
 | `py -m decision_service events` | The latest non-routine events (`--run 2`, `--live`, `--multi`, `--type results`, `--include-routine`, `--limit 0` for all) |
 | `py -m decision_service events --rebuild` | Regroup recorded filings into events (`--run 3` for run 3 onward) |
-| `py -m decision_service init` | Create or upgrade the database tables (the `init` container runs it) |
+| `py -m decision_service init` | Create or upgrade the database tables, and rewrite the `universe` and `holidays` tables the trading service reads (the `init` container runs it) |
 | `py -m decision_service health FILE` | Exit 0 if `poll`/`worker --health-file FILE` touched it recently (the containers' health check) |
 | `py -m decision_service dbcheck` | Is the database reachable, how many rows each table has, and how long a round trip takes |
 | `py -m decision_service migrate` | Copy `data\sources.sqlite` into PostgreSQL (`--replace` empties the target first) |
@@ -344,8 +349,9 @@ load -> gate -> document -> decide (one model call) -> rules -> record
   surprise against last quarter and last year, and horizon. A malformed answer is asked again
   once, then counts as no trade; a refusal is recorded and not asked again.
 - **rules** (fixed, no LLM): buy or sell only if the answer is relevant, new, has a
-  direction, confidence is at least 70 and the stock is in the EQ series, and nothing else
-  has already bought or sold that company in the same session. One story often comes as
+  direction, confidence is at least the minimum (70 by default; `--min-confidence`, which the
+  decider container sets to 35 for paper trading) and the stock is in the EQ series, and
+  nothing else has already bought or sold that company in the same session. One story often comes as
   several filings (an agreement, then an open offer, then a presentation), so only the first
   that qualifies acts. Everything else is `none`, with the reason.
 - **record**: one row in the `decisions` table per event, model and prompt version, with
@@ -433,6 +439,13 @@ The tracker still adds late copies to a claimed event but never reopens it.
 - **Spending:** once the day's live model calls cost `--daily-budget` dollars (default 2),
   events are recorded as skipped without a call. Haiku costs about $0.0013 a decision.
 - **Crashes:** an event left in `deciding` for 10 minutes goes back to `new`.
+- **Signals for the trading service:** each live buy or sell also gets a row in the `signals`
+  table (the decision id, stock, action, entry, session date, confidence, move size, horizon,
+  news time), written in the same transaction as the decision. On PostgreSQL the same
+  transaction sends `NOTIFY stonks_signals` with the decision id, which reaches the trading
+  service once it commits. Replays and `none` decisions (including any made with
+  `--ignore-timing`) get no row; SQLite gets the row but has no NOTIFY. See
+  `trading-service/README.md` for what happens next.
 - **Output:** one line per decision, e.g.
   `14:31:05  event #7350  APLAPOLLO  merger_acquisi up 75% large -> BUY now | 24 s after filing, model 5.1 s`;
   decision counts in the heartbeat; a LIVE DECISIONS summary after the report, with the time
@@ -499,7 +512,14 @@ The same, with Claude Haiku 5.5 as the model (the default; `--decide-model sonne
 5.5). It needs `ANTHROPIC_API_KEY` in `.env` and the packages from Setup. Each decision is one
 API call, about 5 seconds and $0.0013. The fixed rules then turn the verdict into buy, sell or
 none: buy or sell only when it is relevant and new, has a direction, has confidence of at least
-70, the stock is in the EQ series, and nothing has acted on that company this session yet.
+70 (`--decide-min-confidence` changes it), the stock is in the EQ series, and nothing has acted
+on that company this session yet.
+
+Every verdict is recorded with its direction and confidence, whatever the action, so a call
+below the threshold can still be checked against the price later. The decider container uses
+`--min-confidence 35` (set 12 Dec 2026): for paper trading, calls from 35% buy or sell too, so
+the paper results show which threshold real money should use. The prompt calls confidence below
+50 a guess; the decider says so when it starts.
 
 A buy or sell is a recorded decision, nothing more: nothing here places orders or tracks
 prices. That is the trading service's job, later. Defaults: 3 decision threads
@@ -559,26 +579,39 @@ between 15:00 and 15:30, and for anything from earlier in the day.
 
 Two containers from one image run the service: `poller` (the `poll` command) and `decider`
 (the `worker` command), beside `postgres`, after a one-off `init`. They share nothing but the
-database and your `data` folder. From `decision-service`:
+database and your `data` folder. The same compose file also runs the trading service's
+`trader` container (see `trading-service/README.md`). It lives at the repository root, so run
+these from `D:\repos\stonksAI`:
 
 ```bash
-docker compose up -d --build      # build the image; start postgres, then init, then poller and decider
-docker compose ps                 # poller and decider "Up ... (healthy)"; init "Exited (0)"
+docker compose up -d --build      # build the images; start postgres, then init, then poller, decider and trader
+docker compose ps                 # poller, decider and trader "Up ... (healthy)"; init "Exited (0)"
 docker compose logs -f poller     # the filings, as the poll window showed them
 docker compose logs -f decider    # the decisions, as the worker window showed them
 docker compose exec decider python -m decision_service decisions --mode live
-docker compose stop               # stop everything; the database and data\ stay
+docker compose stop               # stop everything; the database and decision-service\data stay
 docker compose up -d postgres     # only the database, to run the commands on Windows instead
 ```
 
 The image is Python 3.13 with the packages from `requirements.txt`. Rebuild it after changing
 the code: `docker compose up -d --build`. `.env` and `data\` never go into the image.
 
+The compose file lived in `decision-service` until 12 Dec 2026. Its database volume kept the
+name it got there, `decision-service_stonks-pgdata`; the compose file names it explicitly, so
+the move didn't start an empty database. Since 14 Dec it is marked external: compose uses it
+but never creates or deletes it, so even `docker compose down -v` leaves the data alone (and
+the warning that it "was created for project decision-service" is gone). On a new computer,
+create it once before the first `up`: `docker volume create decision-service_stonks-pgdata`.
+
 **The services**
 
 - **`init`** runs `init`: it creates or upgrades the tables, then exits. It runs first, so the
   poller and the decider don't both try at once on a fresh database. It waits up to 60 seconds
-  for the database to answer.
+  for the database to answer. It also rewrites two reference tables for the trading service:
+  `universe` (the Nifty 500 list's ISINs with their NSE symbol, series and company, from the
+  security lists) and `holidays` (the built-in list plus `data/securities/nse_holidays.txt`).
+  A missing list leaves the table as it was. After changing those files, `docker compose up -d`
+  runs it again.
 - **`poller`** runs `poll --no-report`. There must only ever be one: two would record every
   filing twice. At start it takes a lock in the database, so a second poller, whether another
   container or `poll` in a window on Windows, stops at once with "Another poller is already
@@ -591,8 +624,8 @@ the code: `docker compose up -d --build`. `.env` and `data\` never go into the i
 
 **How your data folder gets into the containers**
 
-`docker-compose.yml` mounts `.\data`, the folder beside it, at `/app/data` in each container
-(a bind mount). Docker Desktop runs the Docker engine in its own WSL 2 virtual machine; for a
+`docker-compose.yml`, at the repository root, mounts `decision-service\data` at `/app/data` in
+each container (a bind mount). Docker Desktop runs the Docker engine in its own WSL 2 virtual machine; for a
 Windows folder, it shares the folder from Windows into that VM and from there into the
 container. The containers read and write the very files you see in Explorer, and there is
 nothing to set up with the WSL 2 backend.
@@ -723,12 +756,13 @@ decision_service/
 tests/           py -m unittest discover -s tests -t .
 Dockerfile       the image for the poller and the decider (Python 3.13)
 requirements.txt the packages the image installs
-docker-compose.yml  postgres, init, poller, decider; data\ mounted into the containers
+../docker-compose.yml  at the repository root: postgres, init, poller, decider, trader; data\ mounted into the containers
+../.env.example        at the repository root: the format of .env
 ```
 
 ## Next steps
 
 1. A market day with the poller and decider in Docker; read the decisions by eye and adjust the prompt.
-2. The Java Spring Boot trading service with Kite Connect: prices, then paper orders from the
-   live decisions.
+2. The Java Spring Boot trading service (`trading-service/`): phase 0 reads the signals; Kite
+   Connect prices, measurement and paper trades follow.
 3. Check decisions against price moves, and set the confidence threshold from the results.

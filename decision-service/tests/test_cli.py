@@ -1,5 +1,7 @@
 """End to end: poll two local feeds through the CLI, then read the report."""
 
+import argparse
+import importlib.util
 import io
 import json
 import tempfile
@@ -8,13 +10,60 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
 from pathlib import Path
 
-from decision_service.cli import main, parse_duration
+from decision_service import cli
+from decision_service.cli import main, make_parser, parse_confidence, parse_duration
 from decision_service.timeutil import IST, utcnow
 
 from decision_service.sources import SOURCES
 from decision_service.store import Store
 
 from .helpers import FIXTURES, FeedServer, cached_route, fixture
+
+
+HAS_DECIDE = all(importlib.util.find_spec(m) is not None for m in ("langgraph", "pydantic", "pypdf"))
+
+
+class MinConfidenceTests(unittest.TestCase):
+    """--min-confidence: the lowest confidence that buys or sells (the decider container uses 35)."""
+
+    def test_the_option_on_each_deciding_command(self):
+        parser = make_parser()
+        self.assertEqual(parser.parse_args(["worker", "--min-confidence", "35"]).min_confidence, 35)
+        self.assertEqual(parser.parse_args(["poll", "--decide-min-confidence", "40"]).min_confidence, 40)
+        self.assertEqual(parser.parse_args(["decide", "--min-confidence", "0"]).min_confidence, 0)
+        self.assertIsNone(parser.parse_args(["worker"]).min_confidence)  # the rules' own default, 70
+
+    def test_only_whole_numbers_from_0_to_100(self):
+        self.assertEqual(parse_confidence("100"), 100)
+        for bad in ("101", "-1", "35.5", "high"):
+            with self.subTest(bad), self.assertRaises(argparse.ArgumentTypeError):
+                parse_confidence(bad)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            make_parser().parse_args(["worker", "--min-confidence", "150"])
+
+    @unittest.skipUnless(HAS_DECIDE, "needs langgraph, pydantic and pypdf")
+    def test_the_live_decider_uses_it_and_says_so(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = make_parser().parse_args([
+                "worker", "--db", str(Path(tmp) / "db.sqlite"), "--model", "fake", "--universe", "all",
+                "--securities-dir", str(FIXTURES), "--amfi-dir", str(Path(tmp) / "amfi"), "--min-confidence", "35"])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                decider = cli._build_live(args)
+            decider.deps.store.close()
+            self.assertEqual(decider.deps.rules.min_confidence, 35)
+            self.assertIn("buys and sells at 35% confidence or more", out.getvalue())
+            self.assertIn("calls the model's confidence a guess", out.getvalue())
+
+            args = make_parser().parse_args(["worker", "--db", str(Path(tmp) / "db.sqlite"), "--model", "fake",
+                                             "--universe", "all", "--amfi-dir", str(Path(tmp) / "amfi")])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                decider = cli._build_live(args)
+            decider.deps.store.close()
+            self.assertEqual(decider.deps.rules.min_confidence, 70)
+            self.assertIn("buys and sells at 70% confidence or more", out.getvalue())
+            self.assertNotIn("a guess", out.getvalue())
 
 
 class CliTests(unittest.TestCase):

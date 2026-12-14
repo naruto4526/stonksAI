@@ -185,6 +185,15 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(self.apply(direction="down", config=RuleConfig(allow_short=False))[0], "none")
         self.assertIn("BE series", self.apply(series="BE")[1])
 
+    def test_a_lower_threshold_for_paper_trading(self):
+        from decision_service.decide.rules import RuleConfig
+
+        paper = RuleConfig(min_confidence=35)
+        self.assertEqual(self.apply(confidence=35, config=paper), ("buy", "up at 35% confidence, entry today"))
+        self.assertEqual(self.apply(confidence=34, config=paper), ("none", "confidence 34 is below 35"))
+        self.assertEqual(self.apply(confidence=40, direction="down", config=paper)[0], "sell")
+        self.assertEqual(self.apply(confidence=40, relevant=False, config=paper), ("none", "not relevant"))
+
     def test_late_decisions_never_act(self):
         from decision_service.decide.gate import GateResult
         from decision_service.decide.rules import RuleConfig, apply

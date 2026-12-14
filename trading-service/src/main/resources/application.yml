@@ -1,0 +1,65 @@
+# The trading service's settings. Any of them can be overridden from the environment, e.g.
+# SPRING_DATASOURCE_PASSWORD or TRADING_INTAKE_POLLINTERVAL=10s. docker-compose.yml (at the
+# repository root) sets the database address and login for the trader container.
+spring:
+  application:
+    name: trading-service
+  datasource:
+    # For a run on Windows against the compose database; the container gets postgres:5432.
+    url: jdbc:postgresql://127.0.0.1:15432/stonks
+    username: stonks
+    # password: from SPRING_DATASOURCE_PASSWORD
+    hikari:
+      pool-name: trading
+      maximum-pool-size: 4
+  flyway:
+    # Flyway creates and upgrades only the "trading" schema, never the decision service's tables.
+    schemas: trading
+    default-schema: trading
+    create-schemas: true
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+server:
+  port: 8080
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: always
+
+trading:
+  decision-schema: public
+  intake:
+    poll-interval: 5s
+    batch-size: 200
+    healthy-within: 60s
+  kite:
+    # From .env, through docker-compose.yml. Without them: no login and no live prices.
+    api-key: ${KITE_API_KEY:}
+    api-secret: ${KITE_API_SECRET:}
+    # Zerodha flushes every access token at 07:30 and issues new ones from 07:35: log in after
+    # 07:35, and a login lasts until 07:30 the next morning.
+    token-flush-at: "07:30"
+    login-reminder-from: "08:45"
+    feed-from: "09:00"
+    feed-until: "15:35"
+    bars-kept: 120
+    snapshot-wait: 5s
+  # Placeholders until capital, limits and exits are decided (todo.md). Not used before phase 3.
+  paper:
+    capital: 100000
+    max-per-trade: 20000
+    max-open-positions: 3
+    max-trades-per-day: 5
+    daily-loss-limit: 3000
+    stop-loss-percent: 1.0
+    target-percent: 2.0
+    time-stop: 60m
+    square-off-at: "15:10"
+    latest-entry-at: "14:30"

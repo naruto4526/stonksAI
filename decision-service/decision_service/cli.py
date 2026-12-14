@@ -36,8 +36,18 @@ DEFAULT_DB = Path("data") / "sources.sqlite"
 DB_HELP = "SQLite file or postgresql:// URL (default: STONKS_DB from the environment or .env, else data/sources.sqlite)"
 
 
-def load_env_file(path: str | Path = ".env") -> None:
-    """Read KEY=VALUE lines from a .env file into the environment, without overriding what is set."""
+def load_env_file(path: str | Path | None = None) -> None:
+    """Read KEY=VALUE lines from a .env file into the environment, without overriding what is set.
+
+    Without a path: .env in the current folder, else in its parent. The repository keeps one .env
+    at its root, beside docker-compose.yml, so commands run from decision-service find it there.
+    """
+    if path is None:
+        for candidate in (Path(".env"), Path("..") / ".env"):
+            if candidate.is_file():
+                load_env_file(candidate)
+                return
+        return
     path = Path(path)
     if not path.is_file():
         return
@@ -78,6 +88,30 @@ def parse_duration(text: str) -> float:
         raise argparse.ArgumentTypeError(f"bad duration {text!r}; use e.g. 45s, 30m, 6h30m")
     scale = {"h": 3600, "m": 60, "s": 1}
     return sum(float(number) * scale[unit] for number, unit in parts)
+
+
+MIN_CONFIDENCE_HELP = ("the lowest model confidence, 0-100, that buys or sells; below it the action is none "
+                       "(default 70)")
+LOW_CONFIDENCE_NOTE = ("Below 50 the prompt calls the model's confidence a guess: buys and sells that low are for "
+                       "paper-trading data, to find the threshold for real money.")
+
+
+def parse_confidence(text: str) -> int:
+    """A confidence threshold: a whole number from 0 to 100."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"bad confidence {text!r}; use a whole number from 0 to 100") from None
+    if not 0 <= value <= 100:
+        raise argparse.ArgumentTypeError(f"confidence must be from 0 to 100, got {value}")
+    return value
+
+
+def _rules(args):
+    """The rules that turn a decision into an action, with --min-confidence if given."""
+    from .decide.rules import RuleConfig
+
+    return RuleConfig() if args.min_confidence is None else RuleConfig(min_confidence=args.min_confidence)
 
 
 def parse_assignments(values: list[str] | None, what: str) -> dict[str, str]:
@@ -154,11 +188,13 @@ def _build_live(args):
         model = AnthropicModel(MODELS[args.model], effort=None if args.effort == "default" else args.effort)
     sizes = companysize_mod.CompanySizes.load_dir(args.amfi_dir)
     securities = securities_mod.SecurityMaster.load_dir(args.securities_dir)
+    rules = _rules(args)
     deps = Deps(
         store=Store(args.db),  # its own connection, so deciding never waits on the poller's
         model=model, securities=securities, universe=universe,
         client=HttpClient(user_agent=args.user_agent, timeout=60.0), out_dir=args.documents_dir, sizes=sizes,
         max_lag=timedelta(seconds=args.max_lag) if args.max_lag else None, ignore_timing=args.ignore_timing,
+        rules=rules,
     )
     config = LiveConfig(workers=args.workers, daily_budget=args.daily_budget or None)
 
@@ -170,7 +206,9 @@ def _build_live(args):
     budget = f"up to ${args.daily_budget:g} a day" if args.daily_budget else "no daily cap"
     lag = f"in-session news older than {args.max_lag / 60:g} min is skipped" if args.max_lag else "no stale limit"
     print(f"Deciding live with {model.name} (prompt {_prompt_version()}), {args.workers} workers, {budget}; "
-          f"{scope}; {lag}.")
+          f"{scope}; {lag}; buys and sells at {rules.min_confidence}% confidence or more.")
+    if rules.min_confidence < 50:
+        print(LOW_CONFIDENCE_NOTE)
     if args.ignore_timing:
         print(IGNORE_TIMING_NOTE)
     if not len(sizes):
@@ -202,6 +240,8 @@ def _add_live_options(p, prefix: str) -> None:
     p.add_argument(f"--{prefix}effort", dest="effort", choices=["low", "medium", "high", "default"], default="medium",
                    help="how much the model thinks first (default medium)")
     p.add_argument(f"--{prefix}workers", dest="workers", type=int, default=3, help="decisions in parallel (default 3)")
+    p.add_argument(f"--{prefix}min-confidence", dest="min_confidence", type=parse_confidence, default=None,
+                   help=MIN_CONFIDENCE_HELP)
     p.add_argument("--daily-budget", type=float, default=2.0,
                    help="US dollars of live model calls per day; then events are skipped (default 2; 0 for no cap)")
     p.add_argument("--max-lag", type=parse_duration, default=1800.0,
@@ -295,8 +335,49 @@ def cmd_init(args) -> int:
             time.sleep(2.0)
     counts = ", ".join(f"{table} {store.count(table):,}" for table in TABLES)
     print(f"Database ready at {describe_target(args.db)}: {counts}")
-    store.close()
+    try:
+        for line in write_reference_data(store, args.universe, args.securities_dir, args.holidays):
+            print(line)
+    finally:
+        store.close()
     return 0
+
+
+def write_reference_data(store: Store, universe_path: str | Path, securities_dir: str | Path,
+                         holidays_path: str | Path) -> list[str]:
+    """Rewrite the universe and holidays tables, which the trading service reads, from the
+    files the decider uses. Returns lines to print. A missing universe file or security list
+    leaves the universe table as it was."""
+    lines = []
+    universe = None
+    if not Path(universe_path).exists():
+        lines.append(f"Universe: no file at {universe_path}; the universe table is left as it was.")
+    else:
+        securities = securities_mod.SecurityMaster.load_dir(securities_dir)
+        if not len(securities):
+            lines.append(f"Universe: no security lists in {securities_dir}; the universe table is left as it was.")
+        else:
+            universe, unknown = [], []
+            for isin in sorted(documents_mod.load_universe(universe_path)):
+                security = securities.by_isin.get(isin)
+                if security is None or not security.nse_symbol:
+                    unknown.append(isin)
+                    continue
+                universe.append({"isin": isin, "nse_symbol": security.nse_symbol.upper(), "series": security.series,
+                                 "company": security.name})
+            note = f"; {len(unknown)} without an NSE symbol, left out: {', '.join(unknown[:5])}" if unknown else ""
+            if len(unknown) > 5:
+                note += ", ..."
+            lines.append(f"Universe: {len(universe)} stocks from {universe_path}{note}.")
+    holidays_mod.load_file(holidays_path)
+    holidays = [{"day": day.isoformat(), "name": name} for day, name in holidays_mod.all_holidays().items()]
+    years = sorted({row["day"][:4] for row in holidays})
+    lines.append(f"Holidays: {len(holidays)} ({', '.join(years) or 'none'}).")
+    warning = holidays_mod.missing_year_warning(utcnow().date())
+    if warning:
+        lines.append(warning)
+    store.replace_reference(universe, holidays)
+    return lines
 
 
 def cmd_worker(args) -> int:
@@ -732,7 +813,11 @@ def cmd_decide(args) -> int:
     client = HttpClient(user_agent=args.user_agent, timeout=60.0)
     deps = Deps(store=store, model=model, securities=securities, universe=universe, client=client, out_dir=args.out,
                 sizes=sizes, max_lag=timedelta(seconds=args.max_lag) if args.max_lag else None,
-                ignore_timing=args.ignore_timing)
+                ignore_timing=args.ignore_timing, rules=_rules(args))
+    if args.min_confidence is not None:
+        print(f"Buys and sells at {args.min_confidence}% confidence or more.")
+        if args.min_confidence < 50:
+            print(LOW_CONFIDENCE_NOTE)
     if args.ignore_timing:
         print(IGNORE_TIMING_NOTE)
     results: list[dict] = []
@@ -893,6 +978,7 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--amfi-dir", default=str(companysize_mod.DEFAULT_DIR), help="folder with the imported AMFI sizes")
     p.add_argument("--out", default=str(documents_mod.DEFAULT_OUT), help="folder for downloaded documents")
     p.add_argument("--again", action="store_true", help="redo events this model and prompt already decided")
+    p.add_argument("--min-confidence", type=parse_confidence, default=None, help=MIN_CONFIDENCE_HELP)
     p.add_argument("--max-lag", type=parse_duration, default=0.0,
                    help="skip in-session news decided longer than this after it could first be traded, as live "
                         "decisions do (default 0: no limit)")
@@ -928,6 +1014,12 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", default=default_db(), help=DB_HELP)
     p.add_argument("--wait", type=parse_duration, default=60.0,
                    help="keep trying to reach the database this long (default 60s)")
+    p.add_argument("--universe", default=str(documents_mod.DEFAULT_UNIVERSE),
+                   help="ISIN list written to the universe table, for the trading service (default %(default)s)")
+    p.add_argument("--securities-dir", default=str(securities_mod.DEFAULT_DIR),
+                   help="security lists that give each ISIN its NSE symbol (default %(default)s)")
+    p.add_argument("--holidays", default=str(holidays_mod.HOLIDAYS_FILE),
+                   help="extra holidays for the holidays table, besides the built-in ones (default %(default)s)")
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("health", help="exit 0 if a --health-file is fresh (a container health check)")

@@ -7,7 +7,7 @@ requires-python = ">=3.10"
 dependencies = []  # standard library only, so far
 
 [project.optional-dependencies]
-postgres = ["psycopg[binary]>=3.1"]  # the PostgreSQL driver
+postgres = ["psycopg[binary]>=3.2"]  # the PostgreSQL driver
 documents = ["pypdf[crypto]>=4"]  # reading PDF text in the document test; crypto opens AES-encrypted PDFs
 decide = ["langgraph>=1.0", "pydantic>=2.7", "anthropic>=0.70", "pypdf[crypto]>=4"]  # the decision step
 

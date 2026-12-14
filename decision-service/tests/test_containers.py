@@ -285,28 +285,55 @@ class SigtermTests(unittest.TestCase):
             self.assertNotIn("Traceback", output)
 
 
+COMPOSE_FILE = ROOT.parent / "docker-compose.yml"  # at the repository root, for every service
+
+
 @unittest.skipUnless(HAS_YAML, "needs PyYAML to read docker-compose.yml")
+@unittest.skipUnless(COMPOSE_FILE.is_file(), "the repository root's docker-compose.yml isn't beside this folder")
 class ComposeFileTests(unittest.TestCase):
-    def test_every_service_command_is_one_the_cli_accepts(self):
+    def setUp(self):
         import yaml
 
-        compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+        self.compose = yaml.safe_load(COMPOSE_FILE.read_text(encoding="utf-8"))
+        self.services = self.compose["services"]
+
+    def test_every_service_command_is_one_the_cli_accepts(self):
         parser = make_parser()
-        services = compose["services"]
-        self.assertEqual(set(services), {"postgres", "init", "poller", "decider"})
+        services = self.services
+        self.assertEqual(set(services), {"postgres", "init", "poller", "decider", "trader"})
         for name in ("init", "poller", "decider"):
             with self.subTest(name):
                 service = services[name]
+                self.assertEqual(service["build"], "./decision-service")
                 parser.parse_args(service["command"])  # exits on an unknown option
                 self.assertIn("STONKS_DB", service["environment"])
                 self.assertIn("@postgres:5432/", service["environment"]["STONKS_DB"])
-                self.assertIn("./data:/app/data", service["volumes"])
+                self.assertIn("./decision-service/data:/app/data", service["volumes"])
                 check = service.get("healthcheck", {}).get("test")
                 if check:
                     parser.parse_args(check[4:])  # ["CMD", "python", "-m", "decision_service", "health", ...]
         self.assertIn("ANTHROPIC_API_KEY", services["decider"]["environment"])
         self.assertNotIn("ANTHROPIC_API_KEY", services["poller"]["environment"])  # only the decider needs it
         self.assertEqual(services["poller"]["depends_on"]["init"]["condition"], "service_completed_successfully")
+
+    def test_the_database_keeps_its_volume_after_the_move_to_the_root(self):
+        self.assertEqual(self.compose["name"], "stonksai")
+        self.assertEqual(self.compose["volumes"]["stonks-pgdata"]["name"], "decision-service_stonks-pgdata")
+        self.assertIs(self.compose["volumes"]["stonks-pgdata"]["external"], True)  # down -v can't delete it
+        self.assertIn("stonks-pgdata:/var/lib/postgresql/data", self.services["postgres"]["volumes"])
+
+    def test_the_trader_waits_for_init_and_gets_only_the_database(self):
+        trader = self.services["trader"]
+        self.assertEqual(trader["build"], "./trading-service")
+        self.assertEqual(trader["depends_on"]["init"]["condition"], "service_completed_successfully")
+        env = trader["environment"]
+        self.assertEqual(env["SPRING_DATASOURCE_URL"], "jdbc:postgresql://postgres:5432/stonks")
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertEqual((env["KITE_API_KEY"], env["KITE_API_SECRET"]), ("${KITE_API_KEY:-}", "${KITE_API_SECRET:-}"))
+        for name in ("init", "poller", "decider"):  # the Kite keys go to the trader only
+            self.assertFalse(any(key.startswith("KITE_") for key in self.services[name].get("environment", {})))
+        self.assertTrue(all(p.startswith("127.0.0.1:") for p in trader["ports"]))
+        self.assertIn("/actuator/health", " ".join(trader["healthcheck"]["test"]))
 
     def test_the_image_leaves_secrets_and_data_out(self):
         ignored = (ROOT / ".dockerignore").read_text(encoding="utf-8").split()

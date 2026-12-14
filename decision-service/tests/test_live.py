@@ -141,6 +141,10 @@ class LiveDeciderTests(FlowFixture, unittest.TestCase):
             self.assertEqual(decider.stop(), [])
         row = self.store.decisions()[0]
         self.assertEqual((row["mode"], row["action"], row["entry"]), ("live", "buy", "today"))
+        signal = self.store.signals()[0]  # what the trading service picks up
+        self.assertEqual((signal["decision_id"], signal["event_id"], signal["action"], signal["entry"]),
+                         (row["id"], event_id, "buy", "today"))
+        self.assertEqual(signal["nse_symbol"], self.store.get_event(event_id)["nse_symbol"])
         self.assertEqual(decider.stats["buy"], 1)
         self.assertEqual(len(decider.deps.model.calls), 1)
         event, state = results[0]
