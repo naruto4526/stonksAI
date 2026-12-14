@@ -181,6 +181,82 @@ class FeedManagerTest {
         assertTrue(manager.focus("NOSUCHSTOCK").isEmpty());
     }
 
+    /**
+     * 14 Dec 2026: the computer slept for two and a half hours; on waking the client reconnected by
+     * itself, but the last event it passed on was "disconnected" while prices kept arriving.
+     */
+    @Test
+    void pricesAfterADisconnectMeanItIsLiveAgain() throws Exception {
+        liveAtNine();
+        clock.set(MONDAY, 14, 10);
+        feed().drop();
+        assertEquals(FeedState.DISCONNECTED, manager.state());
+        assertFalse(manager.live());
+        manager.focus("TCS");  // while down: nothing sent yet
+        assertTrue(feed().tokensIn(TickFeed.Mode.FULL).isEmpty());
+
+        feed().connected = true;  // the client's own reconnect, with no "connected" event
+        feed().send(TickData.quote(1510401L, 1180.5, 1000));
+        assertEquals(FeedState.CONNECTED, manager.state());
+        assertTrue(manager.live());
+        assertEquals(List.of(2953217L), feed().tokensIn(TickFeed.Mode.FULL));  // full mode restored
+        assertEquals(QUOTE_TOKENS.size() * 2, feed().tokensIn(TickFeed.Mode.QUOTE).size());  // quote sent again
+
+        feed().send(TickData.quote(1510401L, 1181.0, 1100));
+        assertEquals(QUOTE_TOKENS.size() * 2, feed().tokensIn(TickFeed.Mode.QUOTE).size());  // only once
+        assertEquals(1, feeds.size());
+    }
+
+    @Test
+    void aSilentFeedIsReplacedWhileTheMarketIsOpen() throws Exception {
+        liveAtNine();
+        clock.set(MONDAY, 10, 0);
+        feed().send(TickData.quote(1510401L, 1180.5, 1000));
+        clock.advance(Duration.ofSeconds(119));
+        manager.check();
+        assertEquals(1, feeds.size());  // under two minutes: left alone
+
+        clock.advance(Duration.ofSeconds(1));
+        manager.check();
+        assertEquals(2, feeds.size());
+        assertTrue(feeds.get(0).stopped);
+        assertEquals("access-1", feed().accessToken);
+        assertEquals(FeedState.STARTING, manager.state());
+        assertTrue(manager.status().lastError().startsWith("no prices for 2 min; opened a new connection (10:02:00)"),
+                manager.status().lastError());
+
+        clock.advance(Duration.ofSeconds(119));  // the new connection gets its own two minutes
+        manager.check();
+        assertEquals(2, feeds.size());
+        feed().connect();
+        feed().send(TickData.quote(1510401L, 1182.0, 1200));
+        clock.advance(Duration.ofSeconds(119));
+        manager.check();
+        assertEquals(2, feeds.size());  // prices arrived: fine
+        clock.advance(Duration.ofSeconds(1));
+        manager.check();
+        assertEquals(3, feeds.size());
+    }
+
+    @Test
+    void quietSpellsBeforeTheOpenAndAtTheCloseAreLeftAlone() throws Exception {
+        liveAtNine();  // 09:00: the pre-open can be quiet for minutes
+        clock.set(MovableClock.at(MONDAY, 9, 15, 59));
+        manager.check();
+        assertEquals(1, feeds.size());
+        clock.set(MONDAY, 9, 16);
+        manager.check();
+        assertEquals(2, feeds.size());  // nothing since 09:00 and the market is open: replaced
+
+        feed().connect();
+        clock.set(MONDAY, 15, 26);
+        feed().send(TickData.quote(1510401L, 1180.5, 1000));
+        clock.set(MONDAY, 15, 29);
+        manager.check();
+        assertEquals(2, feeds.size());  // three minutes quiet, but at the close
+        assertFalse(feed().stopped);
+    }
+
     @Test
     void beforeTheInstrumentsAreLoadedNothingCanBeFocused() {
         assertTrue(manager.focus("TCS").isEmpty());

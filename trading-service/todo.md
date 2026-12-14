@@ -14,6 +14,7 @@
     - ~~Kite Connect subscription, app, key and secret in `.env`~~ (done 13 Dec 2026).
     - ~~Check the app's redirect URL~~ (the login worked on 14 Dec 2026, so it's right).
     - **Refresh `decision-service/data/securities/nse_equity_l.csv`** (it's from 19 Nov): three ISINs in the Nifty 500 list aren't in it, so neither service can follow them: INE041025011, INE0FDU25010, INE2OVN25015. Download NSE's current `EQUITY_L.csv` over it, then `docker compose run --rm init` and `docker compose restart poller trader`.
+    - **Keep the PC awake on trading days, 09:00 to 15:35** (Windows: Settings > System > Power > "Make my device sleep after": Never, while plugged in). It slept from about 11:40 to 14:10 on 14 Dec 2026.
     - **Java 25 and Maven** on Windows, only if you want to build or run `PostgresIT` outside Docker.
 
 - Phase 0: skeleton (no Kite subscription needed). **Done 12 Dec 2026.**
@@ -39,6 +40,7 @@
 - Phase 1: Kite. Written 13 Dec 2026.
     - **First build and login: done 14 Dec 2026, 11:07.** The image built with the unit tests passing against the real Spring and Kite client; Flyway took `trading` to V2; `init` wrote 497 universe stocks (3 ISINs without an NSE symbol, see above) and 16 holidays; the login was stored until 07:30 the next day; Kite's list had all 497 stocks and the Nifty 50; the feed connected with 498 instruments in quote mode, ticking. The one signal of the morning (PATANJALI, 11:06) came before the login, so its snapshot is `no_session`, as designed.
     - **Fixed 14 Dec 2026: the reconnection settings.** The client refused -1 retries ("for ever"), which also skipped the 30 s interval, leaving its defaults: after a few failed tries it would have stopped until the next day. Now 1,000 tries at most 30 s apart, each value set on its own, and a unit test checks the real client accepts them.
+    - **Fixed 14 Dec 2026: a reconnect that went unnoticed.** After the PC woke at 14:10, the client reconnected by itself and prices flowed, but its last event was "disconnected", so the trader kept the feed marked down: `/kite/status` said "disconnected" with the last tick 0 s ago, and every snapshot would have been recorded without prices. Now prices arriving mark the feed live (and re-send the subscriptions, keeping full mode), and a feed with no prices for 2 minutes while the market is open (09:16 to 15:29) is replaced by a new connection. Errors on the status page now show their time. Three unit tests, one replaying the 14:10 sequence.
     - **Still to check:** after rebuilding the trader, no "Reconnection settings refused" line and no last error on `/kite/status`; then a signal during market hours with a login, giving a snapshot line with a bid and ask. Then mark phase 1 done.
     - Done:
         - **Reference tables in the decision service:** `init` rewrites `universe` (ISIN, NSE symbol, series, company; from the Nifty 500 list and the security lists) and `holidays` (the built-in list plus `nse_holidays.txt`). A missing list leaves the table as it was. 170 Python tests pass on SQLite and PostgreSQL.
@@ -47,7 +49,7 @@
         - **Bars in memory:** latest price, volume, bid and ask; 120 minutes of 1-minute bars per instrument; the price at a moment is the close of the last whole minute before it (none if more than 15 minutes stale).
         - **Snapshots:** `trading.signal_snapshots` for every signal: price, bid and ask (waiting up to 5 s for full mode), volume, price at news and decision time, the Nifty at the same points; otherwise the reason there are none.
         - **Pages and health:** `/kite/status`; `kite` in `/actuator/health` (always UP, with the feed's state).
-        - **Tests:** 82 unit tests (81 on 13 Dec, plus the reconnection settings on 14 Dec), run here against stand-ins for Spring and Zerodha's client and by the image build for real, plus the settings binding; `PostgresIT` covers the new tables with `mvn verify`; the SQL was run against PostgreSQL with tables written by the real Python `init`.
+        - **Tests:** 85 unit tests (81 on 13 Dec; on 14 Dec the reconnection settings, a reconnect seen only through prices, and the silent-feed replacement), run here against stand-ins for Spring and Zerodha's client and by the image build for real, plus the settings binding; `PostgresIT` covers the new tables with `mvn verify`; the SQL was run against PostgreSQL with tables written by the real Python `init`.
     - The bars aren't stored: phase 2 fetches the candles after the close for every decision, which covers the window around each signal.
 
 - Phase 2: measurement

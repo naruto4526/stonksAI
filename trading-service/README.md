@@ -59,7 +59,9 @@ schema, `trading`. All the containers run from one `docker-compose.yml` at the r
    stock with a signal goes into full mode (best bid and ask) for the rest of the day. Held in
    memory only: each instrument's latest price, volume and bid/ask, and its last 120 minutes as
    1-minute bars. After a dropped connection the client reconnects (up to 1,000 tries, at most
-   30 seconds apart) and the subscriptions are sent again.
+   30 seconds apart) and the subscriptions are sent again. Prices arriving count as connected,
+   since the client doesn't always report its own reconnects; if none arrive for 2 minutes while
+   the market is open (09:16 to 15:29), the trader opens a new connection.
 4. **Signal intake** (phase 0). Reads new rows from the decision service's `signals` table,
    woken at once by PostgreSQL's LISTEN/NOTIFY, with a periodic check as a backstop. Sell
    signals, after-hours signals and signals from an earlier session are recorded as skipped
@@ -137,6 +139,11 @@ Then, in a browser on this PC:
   it shows the feed's state and the login).
 
 The first build downloads Maven's libraries and takes a few minutes; later builds reuse them.
+
+Keep the PC awake from 09:00 to 15:35 on trading days. While it sleeps, Docker sleeps too: no
+filings are polled, no decisions are made and no prices arrive. On waking, the poller catches
+up, but filings older than 30 minutes are skipped as stale, so that stretch of news is lost for
+trading. (14 Dec 2026: asleep from about 11:40 to 14:10.)
 
 **Set up once:** the Kite Connect app (developers.kite.trade) needs its redirect URL set to
 `http://127.0.0.1:8080/kite/callback`, and its key and secret go into `.env` at the repository

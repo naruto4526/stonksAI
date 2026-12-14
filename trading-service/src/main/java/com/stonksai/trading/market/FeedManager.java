@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -38,7 +39,11 @@ import com.stonksai.trading.session.KiteSessionService;
  *       Kite's instrument list, and subscribes to the universe and the Nifty in quote mode.</li>
  *   <li>{@link #focus(String)} puts a stock in full mode, for its bid and ask, for the rest of the
  *       day (a signal does this).</li>
- *   <li>After a reconnect the subscriptions are sent again.</li>
+ *   <li>After a reconnect the subscriptions are sent again. Prices arriving count as connected:
+ *       the client doesn't always report its own reconnects (seen 14 Dec 2026, after the computer
+ *       slept), so the first prices after a disconnect mark the feed live again.</li>
+ *   <li>If no price arrives for {@link #SILENCE_LIMIT} while the market is open (09:16 to 15:29),
+ *       the feed is replaced by a new connection.</li>
  *   <li>If Kite rejects the token, the login is ended and the reminders start.</li>
  *   <li>On a trading day without a login, the log reminds you every 15 minutes from
  *       login-reminder-from until the close.</li>
@@ -48,6 +53,11 @@ public class FeedManager implements SmartLifecycle, LiveMarket {
 
     static final Duration CHECK_EVERY = Duration.ofSeconds(15);
     static final Duration REMIND_EVERY = Duration.ofMinutes(15);
+    /** With ~500 stocks in the feed, prices arrive every second while the market is open. */
+    static final Duration SILENCE_LIMIT = Duration.ofMinutes(2);
+    static final LocalTime WATCH_FROM = Market.OPEN.plusMinutes(1);
+    static final LocalTime WATCH_UNTIL = Market.CLOSE.minusMinutes(1);
+    private static final DateTimeFormatter ERROR_TIME = DateTimeFormatter.ofPattern("HH:mm:ss");
     static final String LOGIN_URL = "http://127.0.0.1:8080/kite/login";
 
     private static final Logger log = LoggerFactory.getLogger(FeedManager.class);
@@ -68,6 +78,7 @@ public class FeedManager implements SmartLifecycle, LiveMarket {
     private volatile InstrumentMap instruments;
     private volatile TickFeed feed;
     private volatile long feedSessionId = -1;
+    private volatile Instant feedStartedAt;
     private volatile FeedState state = FeedState.NO_SESSION;
     private volatile String lastError;
     private volatile Instant nextReminderAt;
@@ -133,7 +144,7 @@ public class FeedManager implements SmartLifecycle, LiveMarket {
         try {
             check();
         } catch (RuntimeException e) {
-            lastError = e.getMessage();
+            noteError(e.getMessage());
             log.error("Live feed check failed", e);
         }
     }
@@ -176,8 +187,32 @@ public class FeedManager implements SmartLifecycle, LiveMarket {
             }
             if (feed == null) {
                 startFeed(current);
+            } else {
+                replaceIfSilent(current, now, time);
             }
         }
+    }
+
+    /** The safety net: a feed that has said nothing for SILENCE_LIMIT while the market is open is replaced. */
+    private void replaceIfSilent(KiteSession session, Instant now, LocalTime time) {
+        if (time.isBefore(WATCH_FROM) || !time.isBefore(WATCH_UNTIL)) {
+            return;  // before the open and around the close, quiet spells are normal
+        }
+        Instant lastTick = market.lastTickAt();
+        Instant lastHeard = lastTick == null || (feedStartedAt != null && lastTick.isBefore(feedStartedAt))
+                ? feedStartedAt : lastTick;
+        if (lastHeard == null || Duration.between(lastHeard, now).compareTo(SILENCE_LIMIT) < 0) {
+            return;
+        }
+        long minutes = Duration.between(lastHeard, now).toMinutes();
+        log.warn("Live prices: nothing for {} min while the market is open; opening a new connection", minutes);
+        noteError("no prices for " + minutes + " min; opened a new connection");
+        stopFeed("no prices for " + minutes + " min");
+        startFeed(session);
+    }
+
+    private void noteError(String message) {
+        lastError = message + " (" + ERROR_TIME.format(clock.instant().atZone(Market.ZONE)) + ")";
     }
 
     /** Universe and holidays, once a day (they change when the decision service's init runs). */
@@ -198,7 +233,7 @@ public class FeedManager implements SmartLifecycle, LiveMarket {
                 log.warn("The universe table is empty: only the Nifty will be in the feed. Run the decision service's init.");
             }
         } catch (SQLException e) {
-            lastError = "reading the universe and holidays: " + e.getMessage();
+            noteError("reading the universe and holidays: " + e.getMessage());
             log.warn("Couldn't read the universe and holidays (is the decision service's init up to date?): {}", e.getMessage());
         }
     }
@@ -218,7 +253,7 @@ public class FeedManager implements SmartLifecycle, LiveMarket {
                     map.niftyToken().map(t -> "found").orElse("not found"));
             return true;
         } catch (KiteCallException e) {
-            lastError = e.getMessage();
+            noteError(e.getMessage());
             if (e.tokenRejected()) {
                 sessions.invalidate(session, "Kite rejected the access token");
                 state = FeedState.NO_SESSION;
@@ -234,11 +269,12 @@ public class FeedManager implements SmartLifecycle, LiveMarket {
         TickFeed created = feeds.get();
         feed = created;
         feedSessionId = session.id();
+        feedStartedAt = clock.instant();
         state = FeedState.STARTING;
         try {
             created.start(session.accessToken(), new Listener(created));
         } catch (RuntimeException e) {
-            lastError = e.getMessage();
+            noteError(e.getMessage());
             state = FeedState.ERROR;
             log.warn("Couldn't connect to Kite's live feed; trying again shortly: {}", e.getMessage());
             feed = null;
@@ -346,14 +382,20 @@ public class FeedManager implements SmartLifecycle, LiveMarket {
             if (stale()) {
                 return;
             }
+            int quote = subscribeAll();
+            state = FeedState.CONNECTED;
+            log.info("Live prices: connected; {} instruments in quote mode, {} in full mode", quote, fullTokens.size());
+        }
+
+        /** Quote mode for the feed's instruments, full mode for the focused ones. Returns the quote count. */
+        private int subscribeAll() {
             InstrumentMap map = instruments;
             List<Long> quote = map == null ? List.of() : map.feedTokens();
             owner.subscribe(quote, TickFeed.Mode.QUOTE);
             if (!fullTokens.isEmpty()) {
                 owner.subscribe(new ArrayList<>(fullTokens), TickFeed.Mode.FULL);
             }
-            state = FeedState.CONNECTED;
-            log.info("Live prices: connected; {} instruments in quote mode, {} in full mode", quote.size(), fullTokens.size());
+            return quote.size();
         }
 
         @Override
@@ -373,12 +415,19 @@ public class FeedManager implements SmartLifecycle, LiveMarket {
             for (TickData tick : ticks) {
                 market.onTick(tick, at);
             }
+            if (state != FeedState.CONNECTED) {
+                // Reconnected without a "connected" event we can trust: the prices are the proof.
+                // Subscribing again restores full mode for stocks focused while it was down.
+                state = FeedState.CONNECTED;
+                int quote = subscribeAll();
+                log.info("Live prices: receiving again; {} instruments in quote mode, {} in full mode", quote, fullTokens.size());
+            }
         }
 
         @Override
         public void error(String message) {
             if (!stale()) {
-                lastError = message;
+                noteError(message);
                 log.warn("Live prices: {}", message);
             }
         }
